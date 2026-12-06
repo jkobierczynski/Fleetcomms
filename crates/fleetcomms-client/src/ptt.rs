@@ -38,6 +38,10 @@ pub enum Input {
     Vad(bool),
     /// "a" in the terminal: away / back.
     ToggleAway,
+    /// The window asks to move to this group.
+    MoveTo(String),
+    /// The window sets the groups to monitor.
+    Monitor(Vec<String>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -6,13 +6,27 @@ use anyhow::{Context, Result, bail};
 use fleetcomms_proto::*;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use std::sync::{Arc, Mutex};
 
-pub struct Api {
-    http: reqwest::Client,
-    server: String,
+/// The signed-in session, shared by every clone of an [`Api`]: the app window,
+/// its chat and voice all use one session, so a refresh by one is seen by all.
+#[derive(Default)]
+struct Auth {
     access_token: Option<String>,
     session: Option<Session>,
 }
+
+#[derive(Clone)]
+pub struct Api {
+    http: reqwest::Client,
+    server: String,
+    auth: Arc<Mutex<Auth>>,
+    /// One refresh at a time; the others wait and use its result.
+    refreshing: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// The server refused the refresh token.
+struct Rejected;
 
 impl Api {
     /// Credentials only travel over HTTPS. Plain HTTP is accepted for this
@@ -39,8 +53,8 @@ impl Api {
                 .build()
                 .expect("reqwest client"),
             server: server.trim_end_matches('/').to_string(),
-            access_token: None,
-            session: None,
+            auth: Arc::default(),
+            refreshing: Arc::default(),
         })
     }
 
@@ -50,7 +64,7 @@ impl Api {
             bail!("not signed in: run `fleetcomms login --server <url>` first");
         };
         let mut api = Api::new(&session.server)?;
-        api.session = Some(session);
+        api.auth.lock().expect("auth").session = Some(session);
         api.refresh().await?;
         Ok(api)
     }
@@ -59,31 +73,74 @@ impl Api {
         &self.server
     }
 
-    pub fn user(&self) -> Option<&UserInfo> {
-        self.session.as_ref().map(|s| &s.user)
+    pub fn user(&self) -> Option<UserInfo> {
+        let a = self.auth.lock().expect("auth");
+        a.session.as_ref().map(|s| s.user.clone())
     }
 
+    fn token(&self) -> Result<String> {
+        let a = self.auth.lock().expect("auth");
+        a.access_token.clone().context("not signed in")
+    }
+
+    /// Get a fresh access token now.
     async fn refresh(&mut self) -> Result<()> {
-        let refresh_token = self
-            .session
-            .as_ref()
-            .context("no session")?
-            .refresh_token
-            .clone();
+        let _one = self.refreshing.clone().lock_owned().await;
+        self.refresh_locked().await
+    }
+
+    /// The access token `used` was refused: refresh, unless another part of
+    /// the app already did since.
+    async fn refresh_after(&mut self, used: &str) -> Result<()> {
+        let _one = self.refreshing.clone().lock_owned().await;
+        if self.auth.lock().expect("auth").access_token.as_deref() != Some(used) {
+            return Ok(());
+        }
+        self.refresh_locked().await
+    }
+
+    async fn refresh_locked(&mut self) -> Result<()> {
+        let mine = {
+            let a = self.auth.lock().expect("auth");
+            a.session
+                .as_ref()
+                .context("no session")?
+                .refresh_token
+                .clone()
+        };
+        let mut result = self.exchange(&mine).await?;
+        if result.is_err() {
+            // Another Fleetcomms on this PC (a command beside the app window)
+            // may have rotated the token: carry on with the one it saved.
+            if let Some(disk) = store::load_session()?
+                && disk.server == self.server
+                && disk.refresh_token != mine
+            {
+                result = self.exchange(&disk.refresh_token).await?;
+            }
+        }
+        match result {
+            Ok(s) => self.adopt(s),
+            Err(Rejected) => {
+                store::clear_session()?;
+                bail!("your session ended (signed out, or your access changed). Sign in again");
+            }
+        }
+    }
+
+    async fn exchange(&self, refresh_token: &str) -> Result<Result<SessionResponse, Rejected>> {
         let resp = self
             .http
             .post(self.url("/auth/refresh"))
-            .json(&RefreshRequest { refresh_token })
+            .json(&RefreshRequest {
+                refresh_token: refresh_token.to_string(),
+            })
             .send()
             .await?;
         if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-            store::clear_session()?;
-            bail!(
-                "your session ended (signed out, or your access changed). Run `fleetcomms login` again"
-            );
+            return Ok(Err(Rejected));
         }
-        let s: SessionResponse = Self::parse(resp).await?;
-        self.adopt(s)
+        Ok(Ok(Self::parse(resp).await?))
     }
 
     /// Store a fresh session from login, invite redemption or refresh.
@@ -94,8 +151,9 @@ impl Api {
             user: s.user,
         };
         store::save_session(&session)?;
-        self.access_token = Some(s.access_token);
-        self.session = Some(session);
+        let mut a = self.auth.lock().expect("auth");
+        a.access_token = Some(s.access_token);
+        a.session = Some(session);
         Ok(())
     }
 
@@ -129,10 +187,10 @@ impl Api {
         req: impl Fn(&reqwest::Client) -> reqwest::RequestBuilder,
     ) -> Result<T> {
         for attempt in 0..2 {
-            let token = self.access_token.clone().context("not signed in")?;
-            let resp = req(&self.http).bearer_auth(token).send().await?;
+            let token = self.token()?;
+            let resp = req(&self.http).bearer_auth(&token).send().await?;
             if resp.status() == reqwest::StatusCode::UNAUTHORIZED && attempt == 0 {
-                self.refresh().await?;
+                self.refresh_after(&token).await?;
                 continue;
             }
             return Self::parse(resp).await;
@@ -146,10 +204,10 @@ impl Api {
         req: impl Fn(&reqwest::Client) -> reqwest::RequestBuilder,
     ) -> Result<()> {
         for attempt in 0..2 {
-            let token = self.access_token.clone().context("not signed in")?;
-            let resp = req(&self.http).bearer_auth(token).send().await?;
+            let token = self.token()?;
+            let resp = req(&self.http).bearer_auth(&token).send().await?;
             if resp.status() == reqwest::StatusCode::UNAUTHORIZED && attempt == 0 {
-                self.refresh().await?;
+                self.refresh_after(&token).await?;
                 continue;
             }
             if resp.status().is_success() {
@@ -184,7 +242,7 @@ impl Api {
         } else {
             bail!("unexpected server URL {}", self.server)
         };
-        Ok((ws, self.access_token.clone().context("not signed in")?))
+        Ok((ws, self.token()?))
     }
 
     pub async fn roster(&mut self, channel_id: &str) -> Result<Roster> {
@@ -343,10 +401,10 @@ impl Api {
     pub async fn chat_picture(&mut self, message: i64) -> Result<Vec<u8>> {
         let url = self.url(&format!("/chat/pictures/{message}"));
         for attempt in 0..2 {
-            let token = self.access_token.clone().context("not signed in")?;
-            let resp = self.http.get(&url).bearer_auth(token).send().await?;
+            let token = self.token()?;
+            let resp = self.http.get(&url).bearer_auth(&token).send().await?;
             if resp.status() == reqwest::StatusCode::UNAUTHORIZED && attempt == 0 {
-                self.refresh().await?;
+                self.refresh_after(&token).await?;
                 continue;
             }
             if resp.status().is_success() {
@@ -439,12 +497,12 @@ impl Api {
     pub async fn logout(&mut self) -> Result<bool> {
         let url = self.url("/auth/logout");
         for attempt in 0..2 {
-            let token = self.access_token.clone().context("not signed in")?;
-            let resp = self.http.post(&url).bearer_auth(token).send().await?;
+            let token = self.token()?;
+            let resp = self.http.post(&url).bearer_auth(&token).send().await?;
             if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
                 if attempt == 0 {
                     // The access token may just have expired: get a fresh one and retry.
-                    match self.refresh().await {
+                    match self.refresh_after(&token).await {
                         Ok(()) => continue,
                         // refresh() forgets the session when the server rejects it.
                         Err(_) if store::load_session()?.is_none() => return Ok(false),

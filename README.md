@@ -4,7 +4,7 @@ Fleet voice for Star Citizen orgs, separate from Discord, with Discord roles dec
 
 - **Voice** runs through a self-hosted [LiveKit](https://livekit.io) server.
 - **Access** comes from the org's Discord server: players log in with Discord, and their Discord roles map to Org admin, Fleet command, Group lead, Member or Guest. Leaving the Discord server removes access straight away.
-- **The client** is a single Rust program that sits beside the game (never inside it), so Easy Anti-Cheat has nothing to object to. Today it is a command-line client with push-to-talk per net (HOTAS buttons included), an in-game overlay, and groups run by Fleet command; an admin panel and chat follow. See [docs/PLAN.md](docs/PLAN.md).
+- **The client** is a single Rust program that sits beside the game (never inside it), so Easy Anti-Cheat has nothing to object to. It is one window for players and the people who run ops (voice, chat, groups, settings), with push-to-talk per net (HOTAS buttons included) and an in-game overlay. Everything also works from the command line. See [docs/PLAN.md](docs/PLAN.md).
 
 ## Run the server
 
@@ -27,9 +27,23 @@ On a VPS with Docker and two DNS names (one for the org server, one for LiveKit)
    docker compose exec fleetcomms fleetcomms-server invite --role org_admin --hours 24
    ```
 
-## Use the client
+## Use the app
 
-Download `fleetcomms.exe` from the latest CI run (Actions → CI → artifacts), or build it with `cargo build --release -p fleetcomms-client`.
+Download `fleetcomms.exe` from the latest CI run (Actions → CI → artifacts), or build it with `cargo build --release -p fleetcomms-client`, and double-click it.
+
+1. **Sign in.** Type your org's server address and press "Sign in with Discord" (your browser opens), or use an invite code from your org with the name others will see.
+2. **Pick a channel** on the left. Each column is a group with the people in it.
+3. **Press Join** on your group. "Hold to talk" talks while you hold the mouse button; the people talking light up green. "Move here" changes group, "listen in" hears another group too, "Leave voice" leaves.
+4. **Settings** (top right): your push-to-talk buttons (press "Set..." and then the key, mouse or joystick button), voice activation with a microphone test, the in-game overlay's corner and opacity, and chat read aloud.
+5. **Chat** is on the right: pick a chat, write, post a picture.
+
+"I'm away" at the top tells everyone you stepped away. People who run a channel see the admin tools in the same window: drag people between groups, the `...` menus, new groups, templates, chat rules, and `x` next to any message to delete it. Org admins make new channels and invite codes on the left.
+
+![The app](docs/app.png)
+
+## Use the command line
+
+Every command still works, for scripts and for the terminal. `fleetcomms --help` lists them.
 
 ```sh
 fleetcomms login --server https://comms.example.org     # Discord sign-in in the browser

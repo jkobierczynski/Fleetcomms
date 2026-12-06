@@ -13,15 +13,105 @@ use fleetcomms_proto::{
 };
 use livekit::prelude::*;
 use std::collections::{BTreeMap, HashSet};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
-/// Print a line that also works while the terminal is in raw mode.
+/// A line about the session: printed in the terminal (also while it is in
+/// raw mode), or added to the app window's voice log.
 macro_rules! say {
     ($($arg:tt)*) => {{
-        print!("{}\r\n", format!($($arg)*));
-        let _ = std::io::Write::flush(&mut std::io::stdout());
+        crate::voice::emit(format!($($arg)*));
     }};
+}
+
+/// Where the app window wants the session's lines, while one runs from it.
+type Sink = (Arc<Mutex<VoiceState>>, Repaint);
+static SINK: Mutex<Option<Sink>> = Mutex::new(None);
+
+/// Asks the window to draw again after the state changed.
+pub type Repaint = Arc<dyn Fn() + Send + Sync>;
+
+/// Lines the window's voice log keeps.
+const LOG_LINES: usize = 60;
+
+pub(crate) fn emit(line: String) {
+    let sink = SINK.lock().expect("voice sink").clone();
+    match sink {
+        Some((state, repaint)) => {
+            // The window shows talking and speakers live; the log keeps the rest.
+            if line.starts_with("[TX ") || line.starts_with("[-- ") || line.contains("] speaking: ")
+            {
+                return;
+            }
+            {
+                let mut st = state.lock().expect("voice state");
+                st.log.push(line);
+                let extra = st.log.len().saturating_sub(LOG_LINES);
+                st.log.drain(..extra);
+            }
+            repaint();
+        }
+        None => {
+            print!("{line}\r\n");
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+        }
+    }
+}
+
+/// Where a voice session takes its input from and shows what happens.
+pub enum Host {
+    /// The terminal: keys from it, lines printed to it.
+    Terminal,
+    /// The app window: its buttons send input, it draws [`VoiceState`].
+    Window(WindowHost),
+}
+
+pub struct WindowHost {
+    pub inputs: mpsc::UnboundedReceiver<Input>,
+    /// For the global buttons and the microphone meter.
+    pub input_tx: mpsc::UnboundedSender<Input>,
+    pub state: Arc<Mutex<VoiceState>>,
+    pub repaint: Repaint,
+}
+
+/// What the app window shows about the voice session.
+#[derive(Debug, Clone, Default)]
+pub struct VoiceState {
+    pub channel_id: String,
+    /// Connected to at least one net.
+    pub connected: bool,
+    pub nets: Vec<NetState>,
+    /// The nets you are transmitting on now.
+    pub transmitting: Vec<Net>,
+    /// Voice activation hears you and sends to your group.
+    pub vad_talking: bool,
+    /// The channel allows voice activation.
+    pub vad_allowed: bool,
+    /// The microphone meter for voice activation runs.
+    pub vad_on: bool,
+    pub away: bool,
+    /// Your group's id, and the groups you monitor.
+    pub group_id: Option<String>,
+    pub monitoring: Vec<String>,
+    /// The saved push-to-talk buttons by net, described.
+    pub ptt: Vec<(Net, String)>,
+    pub log: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NetState {
+    pub net: Net,
+    pub name: String,
+    pub talk: bool,
+    pub people: Vec<Person>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Person {
+    pub name: String,
+    pub speaking: bool,
+    pub away: bool,
 }
 
 pub struct JoinOptions {
@@ -98,6 +188,8 @@ struct Session {
     me_away: bool,
     /// How long chat lines stay in the overlay.
     chat_fade: Duration,
+    /// The voice activation meter runs.
+    vad_on: bool,
 }
 
 /// Whether a chat room belongs on screen while in this channel: the
@@ -426,6 +518,52 @@ impl Session {
         }
     }
 
+    /// What the app window shows; the log is kept as it is.
+    fn fill(&self, st: &mut VoiceState, req: &VoicePlanRequest) {
+        st.connected = !self.rooms.is_empty();
+        let order = |n: Net| match n {
+            Net::Primary => 0,
+            Net::Command => 1,
+            Net::Broadcast => 2,
+            Net::Monitor => 3,
+        };
+        let mut rooms: Vec<&Joined> = self.rooms.values().collect();
+        rooms.sort_by_key(|j| (order(j.grant.net), j.grant.name.to_lowercase()));
+        st.nets = rooms
+            .into_iter()
+            .map(|j| {
+                let mut people: Vec<Person> = j
+                    .people
+                    .iter()
+                    .map(|(id, name)| Person {
+                        name: name.clone(),
+                        speaking: j.speaking.contains(id),
+                        away: self.away.contains(id),
+                    })
+                    .collect();
+                people.sort_by_key(|p| p.name.to_lowercase());
+                NetState {
+                    net: j.grant.net,
+                    name: j.grant.name.clone(),
+                    talk: j.mic.is_some(),
+                    people,
+                }
+            })
+            .collect();
+        st.transmitting = self
+            .held
+            .iter()
+            .copied()
+            .filter(|n| self.can_talk(*n))
+            .collect();
+        st.vad_talking = self.vad_talking() && self.can_talk(Net::Primary);
+        st.vad_allowed = self.vad_allowed;
+        st.vad_on = self.vad_on;
+        st.away = self.me_away;
+        st.group_id = self.my_group().map(str::to_string);
+        st.monitoring = req.monitor.clone();
+    }
+
     /// A line from Fleetcomms itself in the overlay's chat area.
     fn note(&mut self, text: String) {
         self.chat.push((
@@ -610,20 +748,50 @@ async fn post(api: &mut Api, session: &mut Session, room: &str, text: &str) {
     }
 }
 
-pub async fn join(api: &mut Api, opts: JoinOptions) -> Result<()> {
+/// Clears the window's sink when the session ends, however it ends.
+struct SinkGuard;
+
+impl Drop for SinkGuard {
+    fn drop(&mut self) {
+        *SINK.lock().expect("voice sink") = None;
+    }
+}
+
+pub async fn join(api: &mut Api, opts: JoinOptions, host: Host) -> Result<()> {
     let cfg = crate::config::Config::load()?;
     let global = match &opts.ptt_key {
         Some(_) => Vec::new(),
         None => cfg.all_bindings()?,
     };
+    let (window, mut inputs, tx) = match host {
+        Host::Terminal => {
+            let (tx, rx) = mpsc::unbounded_channel();
+            (None, rx, tx)
+        }
+        Host::Window(w) => {
+            *SINK.lock().expect("voice sink") = Some((w.state.clone(), w.repaint.clone()));
+            {
+                let mut st = w.state.lock().expect("voice state");
+                *st = VoiceState {
+                    channel_id: opts.channel_id.clone(),
+                    ptt: global.iter().map(|(n, b)| (*n, b.describe())).collect(),
+                    log: std::mem::take(&mut st.log),
+                    ..Default::default()
+                };
+            }
+            (Some((w.state, w.repaint)), w.inputs, w.input_tx)
+        }
+    };
+    let _sink = SinkGuard;
     let has_primary = global.iter().any(|(n, _)| *n == Net::Primary);
     let term_key_name = opts.ptt_key.clone().unwrap_or_else(|| "space".into());
-    let term_key = if has_primary {
+    // The window has its own talk button; the terminal falls back to a key.
+    let term_key = if has_primary || window.is_some() {
         None
     } else {
         Some(ptt::parse_key(&term_key_name)?)
     };
-    let me = api.user().cloned().context("no user")?;
+    let me = api.user().context("no user")?;
 
     let mut req = VoicePlanRequest {
         channel_id: opts.channel_id.clone(),
@@ -665,6 +833,7 @@ pub async fn join(api: &mut Api, opts: JoinOptions) -> Result<()> {
             *crate::config::OVERLAY_SECS.start(),
             *crate::config::OVERLAY_SECS.end(),
         ) as u64),
+        vad_on: false,
     };
     // Chat room names, to label incoming messages. Chat is optional here.
     let mut chat_names = Names::load(api).await.ok();
@@ -709,12 +878,16 @@ pub async fn join(api: &mut Api, opts: JoinOptions) -> Result<()> {
         },
         _ => None,
     };
-    let refresh = |s: &Session| {
+    let refresh = |s: &Session, req: &VoicePlanRequest| {
         if let Some(ov) = &overlay {
             ov.show(s.view());
         }
+        if let Some((state, repaint)) = &window {
+            s.fill(&mut state.lock().expect("voice state"), req);
+            repaint();
+        }
     };
-    refresh(&session);
+    refresh(&session, &req);
 
     // Typing needs the overlay; canned messages and speech work without it.
     let hotkey = if overlay.is_some() {
@@ -735,7 +908,6 @@ pub async fn join(api: &mut Api, opts: JoinOptions) -> Result<()> {
         None
     };
 
-    let (tx, mut inputs) = mpsc::unbounded_channel();
     let actions = ptt::Actions {
         talk: global.clone(),
         hotkey,
@@ -755,7 +927,10 @@ pub async fn join(api: &mut Api, opts: JoinOptions) -> Result<()> {
     };
     let typed_tx = tx.clone();
     let vad_tx = tx.clone();
-    let reader = ptt::spawn(term_key, tx)?;
+    let reader = match window {
+        None => Some(ptt::spawn(term_key, tx)?),
+        Some(_) => None,
+    };
     let leave = ptt::leave_key(term_key);
     for net in crate::config::PTT_NETS {
         if !session.can_talk(net) {
@@ -767,12 +942,20 @@ pub async fn join(api: &mut Api, opts: JoinOptions) -> Result<()> {
             .map(|(_, b)| b.describe())
             .collect();
         match (net, keys.is_empty()) {
-            (Net::Primary, true) => match reader.mode {
-                Mode::Hold => say!("Hold [{term_key_name}] in this window to talk to your group."),
-                Mode::Toggle => say!(
+            (Net::Primary, true) => match reader.as_ref().map(|r| r.mode) {
+                Some(Mode::Hold) => {
+                    say!("Hold [{term_key_name}] in this window to talk to your group.")
+                }
+                Some(Mode::Toggle) => say!(
                     "Press [{term_key_name}] in this window to start and stop talking to your group (this terminal cannot report key releases)."
                 ),
+                None => say!(
+                    "Hold the talk button to talk to your group, or set a push-to-talk button in Settings to talk while in game."
+                ),
             },
+            (_, true) if window.is_some() => {
+                say!("No button for the {net} net yet: set one in Settings.")
+            }
             (_, true) => {
                 say!("No button for the {net} net yet: run `fleetcomms bind --net {net}`.")
             }
@@ -813,13 +996,17 @@ pub async fn join(api: &mut Api, opts: JoinOptions) -> Result<()> {
     ) {
         say!("{line}");
     }
-    if leave != "a" {
-        say!(
-            "Press a in this window to set yourself {}.",
-            if session.me_away { "back" } else { "away" }
-        );
+    if window.is_none() {
+        if leave != "a" {
+            say!(
+                "Press a in this window to set yourself {}.",
+                if session.me_away { "back" } else { "away" }
+            );
+        }
+        say!("Press {leave} in this window to leave.");
     }
-    say!("Press {leave} in this window to leave.");
+    session.vad_on = meter.is_some();
+    refresh(&session, &req);
     let mut typing_rooms: Option<Vec<String>> = None;
     // Shift+Enter that sends a message must not open the box again.
     let mut typed_at: Option<tokio::time::Instant> = None;
@@ -829,7 +1016,10 @@ pub async fn join(api: &mut Api, opts: JoinOptions) -> Result<()> {
     loop {
         if replan_soon {
             replan_soon = false;
-            match fetch_plan(api, &mut req).await {
+            let got = fetch_plan(api, &mut req).await;
+            // A move is asked for once; later plans keep the group we are in.
+            req.join_group = None;
+            match got {
                 Ok(p) => {
                     session.apply(p).await;
                     if session.vad_allowed != meter_allowed {
@@ -843,12 +1033,13 @@ pub async fn join(api: &mut Api, opts: JoinOptions) -> Result<()> {
                         ) {
                             say!("{line}");
                         }
+                        session.vad_on = meter.is_some();
                     }
                     (session.away, session.me_away) =
                         load_away(api, &opts.channel_id, &session.me_id).await;
                     // A move changes which group chat is ours.
                     chat_names = Names::load(api).await.ok();
-                    refresh(&session);
+                    refresh(&session, &req);
                 }
                 Err(e) if session.rooms.is_empty() => {
                     say!("{e:#}");
@@ -863,8 +1054,8 @@ pub async fn join(api: &mut Api, opts: JoinOptions) -> Result<()> {
         }
         tokio::select! {
             input = inputs.recv() => match input {
-                Some(Input::TalkStart(net)) => { session.talk(net, true); refresh(&session); }
-                Some(Input::TalkStop(net)) => { session.talk(net, false); refresh(&session); }
+                Some(Input::TalkStart(net)) => { session.talk(net, true); refresh(&session, &req); }
+                Some(Input::TalkStop(net)) => { session.talk(net, false); refresh(&session, &req); }
                 Some(Input::TypeChat) => {
                     let Some(ov) = &overlay else { continue };
                     if typing_rooms.is_some()
@@ -877,7 +1068,7 @@ pub async fn join(api: &mut Api, opts: JoinOptions) -> Result<()> {
                     }
                     let Some(names) = &chat_names else {
                         session.note("chat is unavailable right now".into());
-                        refresh(&session);
+                        refresh(&session, &req);
                         continue;
                     };
                     let reply = session.recent_at.is_some_and(|t| t.elapsed() < REPLY_WINDOW);
@@ -890,7 +1081,7 @@ pub async fn join(api: &mut Api, opts: JoinOptions) -> Result<()> {
                     );
                     if targets.is_empty() {
                         session.note("no chat you can write in here".into());
-                        refresh(&session);
+                        refresh(&session, &req);
                         continue;
                     }
                     let (ids, labels): (Vec<String>, Vec<String>) = targets.into_iter().unzip();
@@ -911,7 +1102,7 @@ pub async fn join(api: &mut Api, opts: JoinOptions) -> Result<()> {
                     {
                         post(api, &mut session, room, &t.text).await;
                     }
-                    refresh(&session);
+                    refresh(&session, &req);
                 }
                 Some(Input::Canned(i)) => {
                     if let Some((_, c)) = canned.get(i) {
@@ -927,14 +1118,14 @@ pub async fn join(api: &mut Api, opts: JoinOptions) -> Result<()> {
                             Some(room) => post(api, &mut session, &room, &c.text).await,
                             None => session.note(format!("\"{}\" not sent: you are not in a group", c.text)),
                         }
-                        refresh(&session);
+                        refresh(&session, &req);
                     }
                 }
                 Some(Input::Vad(open)) => {
                     if session.vad != open {
                         session.vad = open;
                         session.sync_mics();
-                        refresh(&session);
+                        refresh(&session, &req);
                     }
                 }
                 Some(Input::ToggleAway) => {
@@ -947,7 +1138,15 @@ pub async fn join(api: &mut Api, opts: JoinOptions) -> Result<()> {
                         }
                         Err(e) => say!("Could not change your status: {e:#}"),
                     }
-                    refresh(&session);
+                    refresh(&session, &req);
+                }
+                Some(Input::MoveTo(group)) => {
+                    req.join_group = Some(group);
+                    replan_soon = true;
+                }
+                Some(Input::Monitor(groups)) => {
+                    req.monitor = groups;
+                    replan_soon = true;
                 }
                 Some(Input::Quit) | None => break,
             },
@@ -999,7 +1198,7 @@ pub async fn join(api: &mut Api, opts: JoinOptions) -> Result<()> {
                     }
                     _ => {}
                 }
-                refresh(&session);
+                refresh(&session, &req);
             },
             up = updates.recv() => match up {
                 Some(Update::Event(ServerEvent::PlanChanged { channel_id })) if channel_id == opts.channel_id => {
@@ -1026,7 +1225,7 @@ pub async fn join(api: &mut Api, opts: JoinOptions) -> Result<()> {
                         message,
                     )
                     .await;
-                    refresh(&session);
+                    refresh(&session, &req);
                 }
                 Some(Update::Event(ServerEvent::ChatRoomsChanged)) => {
                     chat_names = Names::load(api).await.ok();
@@ -1041,7 +1240,7 @@ pub async fn join(api: &mut Api, opts: JoinOptions) -> Result<()> {
                     } else {
                         session.away.remove(&user_id);
                     }
-                    refresh(&session);
+                    refresh(&session, &req);
                 }
                 Some(Update::Event(_)) => {}
                 Some(Update::Closed) | None => {
@@ -1056,7 +1255,7 @@ pub async fn join(api: &mut Api, opts: JoinOptions) -> Result<()> {
                 let fade = session.chat_fade;
                 session.chat.retain(|(at, _)| at.elapsed() < fade);
                 if session.chat.len() != before {
-                    refresh(&session);
+                    refresh(&session, &req);
                 }
             },
             _ = async {
@@ -1097,6 +1296,15 @@ pub async fn join(api: &mut Api, opts: JoinOptions) -> Result<()> {
     }
     session.close().await;
     say!("Left {}.", opts.channel_name);
+    if let Some((state, repaint)) = &window {
+        let mut st = state.lock().expect("voice state");
+        st.connected = false;
+        st.nets.clear();
+        st.transmitting.clear();
+        st.vad_talking = false;
+        drop(st);
+        repaint();
+    }
     Ok(())
 }
 
