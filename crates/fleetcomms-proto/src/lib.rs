@@ -186,12 +186,33 @@ pub struct Channel {
     pub groups: Vec<Group>,
 }
 
+/// A squad group, or the channel's command net (at most one per channel).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupKind {
+    #[default]
+    Squad,
+    Command,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Group {
     pub id: String,
     pub name: String,
     /// Whether Guests may talk here (otherwise they are listen-only).
     pub guests_may_talk: bool,
+    #[serde(default)]
+    pub kind: GroupKind,
+    /// Locked groups only take members that Fleet command assigns.
+    #[serde(default)]
+    pub locked: bool,
+    /// Whether members of the channel may listen in from another group.
+    #[serde(default = "yes")]
+    pub monitor_allowed: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -204,6 +225,211 @@ pub struct CreateGroupRequest {
     pub name: String,
     #[serde(default)]
     pub guests_may_talk: bool,
+    #[serde(default)]
+    pub kind: GroupKind,
+}
+
+/// `PATCH /groups/{id}`: change only the fields that are set.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateGroupRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locked: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor_allowed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guests_may_talk: Option<bool>,
+}
+
+// ---------------------------------------------------------------------------
+// Assignments, rosters and the voice plan (build step 5)
+// ---------------------------------------------------------------------------
+
+/// One member's place in a channel.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Member {
+    pub user_id: String,
+    pub display_name: String,
+    pub role: AppRole,
+    pub group_id: String,
+    pub is_lead: bool,
+}
+
+/// `GET /channels/{id}/roster`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Roster {
+    pub channel: Channel,
+    /// User ids of the Fleet command members who run this channel.
+    pub commanders: Vec<String>,
+    pub members: Vec<Member>,
+}
+
+/// `GET /users`: accounts that can be assigned (Fleet command and up).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UserSummary {
+    pub id: String,
+    pub display_name: String,
+    pub role: AppRole,
+}
+
+/// `POST /channels/{id}/assign`: put a member in a group (moves them if
+/// they were in another group of the channel).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AssignRequest {
+    pub user_id: String,
+    pub group_id: String,
+}
+
+/// `POST /channels/{id}/leads`, `/commanders`, `/kick`, `/mute`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserFlagRequest {
+    pub user_id: String,
+    /// Appoint (true) or remove (false); for `/mute`, mute or unmute.
+    #[serde(default = "yes")]
+    pub on: bool,
+}
+
+/// A group layout to stamp onto a channel, e.g. "Mining op".
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Template {
+    pub id: String,
+    pub name: String,
+    pub groups: Vec<TemplateGroup>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TemplateGroup {
+    pub name: String,
+    #[serde(default)]
+    pub kind: GroupKind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateTemplateRequest {
+    pub name: String,
+    pub groups: Vec<TemplateGroup>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApplyTemplateRequest {
+    pub template_id: String,
+}
+
+/// The nets a client can be on at once, each with its own PTT.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Net {
+    /// Own group: PTT 1.
+    Primary,
+    /// The channel's command net: PTT 2 (group leads and up).
+    Command,
+    /// Every group in the channel: PTT 3 (Fleet command), everyone else listens.
+    Broadcast,
+    /// Another group, listen-only.
+    Monitor,
+}
+
+impl fmt::Display for Net {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Net::Primary => "group",
+            Net::Command => "command",
+            Net::Broadcast => "broadcast",
+            Net::Monitor => "monitor",
+        })
+    }
+}
+
+/// `POST /voice/plan`: the rooms to be in for one channel.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VoicePlanRequest {
+    pub channel_id: String,
+    /// Join this group if not assigned yet (only unlocked squad groups).
+    #[serde(default)]
+    pub join_group: Option<String>,
+    /// Groups to listen in on.
+    #[serde(default)]
+    pub monitor: Vec<String>,
+    /// Listen only, everywhere.
+    #[serde(default)]
+    pub listen_only: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NetGrant {
+    pub net: Net,
+    /// The group, or the channel id for the broadcast net.
+    pub id: String,
+    pub name: String,
+    pub room: String,
+    pub token: String,
+    pub access: VoiceAccess,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VoicePlan {
+    pub url: String,
+    pub channel: String,
+    pub grants: Vec<NetGrant>,
+}
+
+/// Pushed by the org server over `GET /events` (WebSocket, JSON text frames).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ServerEvent {
+    /// Your assignment or the channel's groups changed: ask for a new plan.
+    PlanChanged { channel_id: String },
+    /// You were removed from the channel by Fleet command.
+    Kicked { channel_id: String },
+    /// Fleet command muted or unmuted you in this channel.
+    Muted { channel_id: String, muted: bool },
+}
+
+/// Who someone is in a channel, for working out their nets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Standing {
+    pub role: AppRole,
+    /// Org admin, or Fleet command appointed to run this channel.
+    pub runs_channel: bool,
+    pub is_lead: bool,
+    pub muted: bool,
+}
+
+/// What `who` may do on one net, or `None` if they may not be on it.
+///
+/// - Primary (own group): talk; Guests only where guests may talk.
+/// - Command net: group leads and channel runners talk; nobody else is on it.
+/// - Broadcast: channel runners talk; everyone else in the channel listens.
+/// - Monitor: listen-only, when the group allows it (runners always may).
+///
+/// A muted member listens everywhere.
+pub fn net_access(who: Standing, net: Net, group: Option<&Group>) -> Option<VoiceAccess> {
+    let talk_if = |ok: bool| {
+        if ok && !who.muted {
+            VoiceAccess::Talk
+        } else {
+            VoiceAccess::Listen
+        }
+    };
+    match net {
+        Net::Primary => {
+            let g = group?;
+            Some(talk_if(who.role != AppRole::Guest || g.guests_may_talk))
+        }
+        Net::Command => (who.is_lead || who.runs_channel).then(|| talk_if(true)),
+        Net::Broadcast => Some(talk_if(who.runs_channel)),
+        Net::Monitor => {
+            let g = group?;
+            if who.runs_channel {
+                return Some(VoiceAccess::Listen);
+            }
+            let ok = who.role != AppRole::Guest
+                && g.monitor_allowed
+                && (g.kind == GroupKind::Squad || who.is_lead);
+            ok.then_some(VoiceAccess::Listen)
+        }
+    }
 }
 
 /// `POST /voice/token`: ask for a LiveKit token for one group.
@@ -254,6 +480,81 @@ pub struct ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn group(kind: GroupKind, guests: bool, monitor: bool) -> Group {
+        Group {
+            id: "gr_1".into(),
+            name: "Wing".into(),
+            guests_may_talk: guests,
+            kind,
+            locked: false,
+            monitor_allowed: monitor,
+        }
+    }
+
+    fn who(role: AppRole, runs: bool, lead: bool) -> Standing {
+        Standing {
+            role,
+            runs_channel: runs,
+            is_lead: lead,
+            muted: false,
+        }
+    }
+
+    #[test]
+    fn nets_follow_the_design() {
+        use VoiceAccess::{Listen, Talk};
+        let squad = group(GroupKind::Squad, false, true);
+        let cmd = group(GroupKind::Command, false, true);
+        let member = who(AppRole::Member, false, false);
+        let lead = who(AppRole::GroupLead, false, true);
+        let fc = who(AppRole::FleetCommand, true, false);
+        let guest = who(AppRole::Guest, false, false);
+
+        assert_eq!(net_access(member, Net::Primary, Some(&squad)), Some(Talk));
+        assert_eq!(net_access(guest, Net::Primary, Some(&squad)), Some(Listen));
+        assert_eq!(
+            net_access(
+                guest,
+                Net::Primary,
+                Some(&group(GroupKind::Squad, true, true))
+            ),
+            Some(Talk)
+        );
+
+        assert_eq!(net_access(member, Net::Command, None), None);
+        assert_eq!(net_access(lead, Net::Command, None), Some(Talk));
+        assert_eq!(net_access(fc, Net::Command, None), Some(Talk));
+
+        assert_eq!(net_access(member, Net::Broadcast, None), Some(Listen));
+        assert_eq!(net_access(lead, Net::Broadcast, None), Some(Listen));
+        assert_eq!(net_access(fc, Net::Broadcast, None), Some(Talk));
+
+        assert_eq!(net_access(member, Net::Monitor, Some(&squad)), Some(Listen));
+        assert_eq!(net_access(member, Net::Monitor, Some(&cmd)), None);
+        assert_eq!(net_access(lead, Net::Monitor, Some(&cmd)), Some(Listen));
+        assert_eq!(net_access(guest, Net::Monitor, Some(&squad)), None);
+        let closed = group(GroupKind::Squad, false, false);
+        assert_eq!(net_access(member, Net::Monitor, Some(&closed)), None);
+        assert_eq!(net_access(fc, Net::Monitor, Some(&closed)), Some(Listen));
+
+        let muted = Standing {
+            muted: true,
+            ..lead
+        };
+        assert_eq!(net_access(muted, Net::Primary, Some(&squad)), Some(Listen));
+        assert_eq!(net_access(muted, Net::Command, None), Some(Listen));
+    }
+
+    #[test]
+    fn events_are_tagged() {
+        let e = ServerEvent::PlanChanged {
+            channel_id: "ch_1".into(),
+        };
+        let json = serde_json::to_string(&e).unwrap();
+        assert_eq!(json, r#"{"type":"plan_changed","channel_id":"ch_1"}"#);
+        assert_eq!(serde_json::from_str::<ServerEvent>(&json).unwrap(), e);
+    }
 
     #[test]
     fn roles_are_ordered_by_rank() {

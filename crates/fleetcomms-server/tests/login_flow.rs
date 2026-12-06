@@ -299,10 +299,11 @@ async fn discord_login_channels_voice_invites_and_removal() {
             "POST",
             &format!("/channels/{}/groups", ch.id),
             Some(admin),
-            Some(json!({"name": "Command net"})),
+            Some(json!({"name": "Command net", "kind": "command"})),
         )
         .await;
-    let _wing: Group = api
+    assert_eq!(cmd.kind, GroupKind::Command);
+    let wing: Group = api
         .json(
             "POST",
             &format!("/channels/{}/groups", ch.id),
@@ -322,18 +323,25 @@ async fn discord_login_channels_voice_invites_and_removal() {
     let chans: Vec<Channel> = api.json("GET", "/channels", Some(admin), None).await;
     assert_eq!(chans[0].groups.len(), 2);
 
-    // Voice token for a group.
-    let vt: VoiceTokenResponse = api
+    // An Org admin runs every channel: command net and broadcast, both talk.
+    let plan: VoicePlan = api
         .json(
             "POST",
-            "/voice/token",
+            "/voice/plan",
             Some(admin),
-            Some(json!({"group_id": cmd.id})),
+            Some(json!({"channel_id": ch.id})),
         )
         .await;
-    assert_eq!(vt.access, VoiceAccess::Talk);
-    assert_eq!(vt.url, "wss://lk.test");
-    assert_eq!(vt.room, format!("fc_{}", cmd.id));
+    assert_eq!(plan.url, "wss://lk.test");
+    let nets: Vec<_> = plan.grants.iter().map(|g| (g.net, g.access)).collect();
+    assert_eq!(
+        nets,
+        vec![
+            (Net::Command, VoiceAccess::Talk),
+            (Net::Broadcast, VoiceAccess::Talk)
+        ]
+    );
+    assert_eq!(plan.grants[0].room, format!("fc_{}", cmd.id));
 
     // Invite a guest; guests get listen-only.
     let inv: InviteResponse = api
@@ -357,15 +365,40 @@ async fn discord_login_channels_voice_invites_and_removal() {
         .await;
     assert_eq!(guest.user.role, AppRole::Guest);
     assert!(guest.user.id.starts_with("local:"));
-    let vt: VoiceTokenResponse = api
+    let plan: VoicePlan = api
         .json(
             "POST",
-            "/voice/token",
+            "/voice/plan",
             Some(&guest.access_token),
-            Some(json!({"group_id": cmd.id})),
+            Some(json!({"channel_id": ch.id, "join_group": wing.id})),
         )
         .await;
-    assert_eq!(vt.access, VoiceAccess::Listen);
+    let nets: Vec<_> = plan.grants.iter().map(|g| (g.net, g.access)).collect();
+    assert_eq!(
+        nets,
+        vec![
+            (Net::Primary, VoiceAccess::Listen),
+            (Net::Broadcast, VoiceAccess::Listen)
+        ]
+    );
+    // Guests may not monitor, and nobody self-joins the command net.
+    let (s1, _, _) = api
+        .call(
+            "POST",
+            "/voice/plan",
+            Some(&guest.access_token),
+            Some(json!({"channel_id": ch.id, "monitor": [cmd.id]})),
+        )
+        .await;
+    let (s2, _, _) = api
+        .call(
+            "POST",
+            "/voice/plan",
+            Some(&guest.access_token),
+            Some(json!({"channel_id": ch.id, "join_group": cmd.id})),
+        )
+        .await;
+    assert_eq!((s1, s2), (StatusCode::FORBIDDEN, StatusCode::FORBIDDEN));
     // Guests cannot create channels, issue invites, or read the audit log.
     let (s1, _, _) = api
         .call(
@@ -485,11 +518,12 @@ async fn discord_login_channels_voice_invites_and_removal() {
     // as an error (LiveKit retries the webhook), not as a silent success.
     let (status, _, _) = api.webhook(&body, Some(&signed_webhook(&body))).await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-    // An enabled account joining is left alone without calling LiveKit.
+    // An account joining a room it may be in, without talk rights it lacks, is
+    // left alone without calling LiveKit.
     let ok_body = json!({
         "event": "participant_joined",
         "id": "ev2",
-        "room": {"name": "fc_x"},
+        "room": {"name": format!("fc_{}", wing.id)},
         "participant": {"identity": guest.user.id},
     })
     .to_string();
@@ -555,4 +589,349 @@ async fn bad_device_proof_is_rejected() {
         )
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+/// A local account made from an invite code.
+async fn invited(api: &Api, admin: &str, role: &str, name: &str, seed: u8) -> SessionResponse {
+    let inv: InviteResponse = api
+        .json("POST", "/invites", Some(admin), Some(json!({"role": role})))
+        .await;
+    let key = SigningKey::from_bytes(&[seed; 32]);
+    let (pk, sig) = proof(&key, &inv.code);
+    api.json(
+        "POST",
+        "/auth/invite",
+        None,
+        Some(json!({"code": inv.code, "display_name": name, "device_public_key": pk, "signature": sig})),
+    )
+    .await
+}
+
+fn nets(plan: &VoicePlan) -> Vec<(Net, String, VoiceAccess)> {
+    plan.grants
+        .iter()
+        .map(|g| (g.net, g.name.clone(), g.access))
+        .collect()
+}
+
+#[tokio::test]
+async fn groups_leads_commanders_kicks_mutes_and_templates() {
+    let roles: Roles = Arc::new(Mutex::new(Some(vec!["1"])));
+    let api = setup(roles).await;
+    let admin = discord_login(&api, &SigningKey::from_bytes(&[9u8; 32]))
+        .await
+        .access_token;
+    let admin = admin.as_str();
+    let fc = invited(&api, admin, "fleet_command", "Fleet Fay", 11).await;
+    let ann = invited(&api, admin, "member", "Ann", 12).await;
+    let ben = invited(&api, admin, "member", "Ben", 13).await;
+    let (fc_t, ann_t, ben_t) = (
+        fc.access_token.as_str(),
+        ann.access_token.as_str(),
+        ben.access_token.as_str(),
+    );
+
+    // A template stamps the groups onto a new channel.
+    let t: Template = api
+        .json(
+            "POST",
+            "/templates",
+            Some(admin),
+            Some(json!({"name": "Mining op", "groups": [
+                {"name": "Command net", "kind": "command"},
+                {"name": "Escort"}, {"name": "Mining"}
+            ]})),
+        )
+        .await;
+    let ch: Channel = api
+        .json(
+            "POST",
+            "/channels",
+            Some(admin),
+            Some(json!({"name": "Op"})),
+        )
+        .await;
+    let added: Vec<Group> = api
+        .json(
+            "POST",
+            &format!("/channels/{}/apply-template", ch.id),
+            Some(admin),
+            Some(json!({"template_id": t.id})),
+        )
+        .await;
+    assert_eq!(added.len(), 3);
+    // Applying it again adds nothing.
+    let again: Vec<Group> = api
+        .json(
+            "POST",
+            &format!("/channels/{}/apply-template", ch.id),
+            Some(admin),
+            Some(json!({"template_id": t.id})),
+        )
+        .await;
+    assert!(again.is_empty());
+    let (escort, mining) = (&added[1], &added[2]);
+    // A second command net is refused.
+    let (status, _, _) = api
+        .call(
+            "POST",
+            &format!("/channels/{}/groups", ch.id),
+            Some(admin),
+            Some(json!({"name": "Cmd 2", "kind": "command"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // Fleet command does not run the channel until an Org admin appoints them.
+    let (status, _, _) = api
+        .call(
+            "POST",
+            &format!("/channels/{}/assign", ch.id),
+            Some(fc_t),
+            Some(json!({"user_id": ann.user.id, "group_id": escort.id})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = api
+        .call(
+            "POST",
+            &format!("/channels/{}/commanders", ch.id),
+            Some(fc_t),
+            Some(json!({"user_id": fc.user.id})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // Members cannot run channels.
+    let (status, _, _) = api
+        .call(
+            "POST",
+            &format!("/channels/{}/commanders", ch.id),
+            Some(admin),
+            Some(json!({"user_id": ann.user.id})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _, _) = api
+        .call(
+            "POST",
+            &format!("/channels/{}/commanders", ch.id),
+            Some(admin),
+            Some(json!({"user_id": fc.user.id})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Now Fleet command assigns Ann to Escort, makes her lead, and locks Mining.
+    for (uri, body) in [
+        (
+            "assign",
+            json!({"user_id": ann.user.id, "group_id": escort.id}),
+        ),
+        ("leads", json!({"user_id": ann.user.id})),
+    ] {
+        let (status, b, _) = api
+            .call(
+                "POST",
+                &format!("/channels/{}/{uri}", ch.id),
+                Some(fc_t),
+                Some(body),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    }
+    let locked: Group = api
+        .json(
+            "PATCH",
+            &format!("/groups/{}", mining.id),
+            Some(fc_t),
+            Some(json!({"locked": true})),
+        )
+        .await;
+    assert!(locked.locked);
+
+    // Ann, a lead: own group, command net, broadcast (listen).
+    let plan: VoicePlan = api
+        .json(
+            "POST",
+            "/voice/plan",
+            Some(ann_t),
+            Some(json!({"channel_id": ch.id})),
+        )
+        .await;
+    assert_eq!(
+        nets(&plan),
+        vec![
+            (Net::Primary, "Escort".into(), VoiceAccess::Talk),
+            (Net::Command, "Command net".into(), VoiceAccess::Talk),
+            (Net::Broadcast, "Op broadcast".into(), VoiceAccess::Listen),
+        ]
+    );
+    // Fleet command put her there, so she cannot move herself.
+    let (status, _, _) = api
+        .call(
+            "POST",
+            "/voice/plan",
+            Some(ann_t),
+            Some(json!({"channel_id": ch.id, "join_group": mining.id})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Ben must pick a group; Mining is locked, Escort is open. He may monitor Mining.
+    let (status, _, _) = api
+        .call(
+            "POST",
+            "/voice/plan",
+            Some(ben_t),
+            Some(json!({"channel_id": ch.id})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _, _) = api
+        .call(
+            "POST",
+            "/voice/plan",
+            Some(ben_t),
+            Some(json!({"channel_id": ch.id, "join_group": mining.id})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let plan: VoicePlan = api
+        .json(
+            "POST",
+            "/voice/plan",
+            Some(ben_t),
+            Some(json!({"channel_id": ch.id, "join_group": escort.id, "monitor": [mining.id]})),
+        )
+        .await;
+    assert_eq!(
+        nets(&plan),
+        vec![
+            (Net::Primary, "Escort".into(), VoiceAccess::Talk),
+            (Net::Broadcast, "Op broadcast".into(), VoiceAccess::Listen),
+            (Net::Monitor, "Mining".into(), VoiceAccess::Listen),
+        ]
+    );
+
+    // Roster shows both, lead first.
+    let roster: Roster = api
+        .json(
+            "GET",
+            &format!("/channels/{}/roster", ch.id),
+            Some(ben_t),
+            None,
+        )
+        .await;
+    let names: Vec<_> = roster
+        .members
+        .iter()
+        .map(|m| (m.display_name.as_str(), m.is_lead))
+        .collect();
+    assert_eq!(names, vec![("Ann", true), ("Ben", false)]);
+    assert_eq!(roster.commanders, vec![fc.user.id.clone()]);
+
+    // Ann (lead) mutes Ben: he only listens. Ben cannot mute Ann.
+    let (status, _, _) = api
+        .call(
+            "POST",
+            &format!("/channels/{}/mute", ch.id),
+            Some(ben_t),
+            Some(json!({"user_id": ann.user.id})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = api
+        .call(
+            "POST",
+            &format!("/channels/{}/mute", ch.id),
+            Some(ann_t),
+            Some(json!({"user_id": ben.user.id})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let plan: VoicePlan = api
+        .json(
+            "POST",
+            "/voice/plan",
+            Some(ben_t),
+            Some(json!({"channel_id": ch.id})),
+        )
+        .await;
+    assert_eq!(plan.grants[0].access, VoiceAccess::Listen);
+
+    // Fleet command kicks Ben: no plan, no self-join, until assigned again.
+    let (status, _, _) = api
+        .call(
+            "POST",
+            &format!("/channels/{}/kick", ch.id),
+            Some(fc_t),
+            Some(json!({"user_id": ben.user.id})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = api
+        .call(
+            "POST",
+            "/voice/plan",
+            Some(ben_t),
+            Some(json!({"channel_id": ch.id, "join_group": escort.id})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = api
+        .call(
+            "POST",
+            &format!("/channels/{}/assign", ch.id),
+            Some(fc_t),
+            Some(json!({"user_id": ben.user.id, "group_id": mining.id})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let plan: VoicePlan = api
+        .json(
+            "POST",
+            "/voice/plan",
+            Some(ben_t),
+            Some(json!({"channel_id": ch.id})),
+        )
+        .await;
+    assert_eq!(plan.grants[0].name, "Mining");
+
+    // Dissolving a group unassigns its members.
+    let (status, _, _) = api
+        .call(
+            "DELETE",
+            &format!("/groups/{}", mining.id),
+            Some(fc_t),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = api
+        .call(
+            "POST",
+            "/voice/plan",
+            Some(ben_t),
+            Some(json!({"channel_id": ch.id})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Every admin action is in the audit log.
+    let log: Vec<Value> = api.json("GET", "/admin/audit", Some(admin), None).await;
+    let actions: Vec<_> = log.iter().map(|e| e["action"].as_str().unwrap()).collect();
+    for a in [
+        "template_saved",
+        "template_applied",
+        "commander_appointed",
+        "member_assigned",
+        "lead_appointed",
+        "group_updated",
+        "joined_group",
+        "muted",
+        "kicked",
+        "group_dissolved",
+    ] {
+        assert!(actions.contains(&a), "missing {a} in {actions:?}");
+    }
 }

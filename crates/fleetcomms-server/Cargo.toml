@@ -8,7 +8,7 @@ license.workspace = true
 [dependencies]
 fleetcomms-proto.workspace = true
 anyhow.workspace = true
-axum = "0.8"
+axum = { version = "0.8", features = ["ws"] }
 base64.workspace = true
 clap.workspace = true
 ed25519-dalek.workspace = true

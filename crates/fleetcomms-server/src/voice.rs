@@ -5,32 +5,37 @@
 
 use crate::config::LiveKitConfig;
 use anyhow::Result;
-use fleetcomms_proto::{AppRole, Group, VoiceAccess};
+use fleetcomms_proto::{AppRole, VoiceAccess};
 use livekit_api::access_token::TokenVerifier;
 use livekit_api::access_token::{AccessToken, VideoGrants};
 use livekit_api::services::room::RoomClient;
 use livekit_api::webhooks::WebhookReceiver;
 use std::time::Duration;
 
-/// LiveKit room name for a group.
+/// LiveKit room name for a group (squad or command net).
 pub fn room_name(group_id: &str) -> String {
     format!("fc_{group_id}")
 }
 
-/// What a role may do in a group.
-///
-/// Guests listen unless the group is opened to them. Everyone else may talk.
-/// Group assignment and per-net restrictions (who may talk where) arrive with
-/// build step 5; until then any non-guest may talk in any group.
-pub fn access_for(role: AppRole, group: &Group, listen_only: bool) -> VoiceAccess {
-    let may_talk = match role {
-        AppRole::Guest => group.guests_may_talk,
-        _ => true,
-    };
-    if may_talk && !listen_only {
-        VoiceAccess::Talk
-    } else {
-        VoiceAccess::Listen
+/// LiveKit room name for a channel's broadcast net.
+pub fn broadcast_room(channel_id: &str) -> String {
+    format!("fc_bc_{channel_id}")
+}
+
+/// What a LiveKit room name refers to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RoomRef {
+    Group(String),
+    Broadcast(String),
+}
+
+impl RoomRef {
+    pub fn parse(room: &str) -> Option<Self> {
+        if let Some(ch) = room.strip_prefix("fc_bc_") {
+            Some(Self::Broadcast(ch.to_string()))
+        } else {
+            room.strip_prefix("fc_").map(|g| Self::Group(g.to_string()))
+        }
     }
 }
 
@@ -134,6 +139,46 @@ impl Voice {
         Ok(())
     }
 
+    /// Let someone already in a room talk or not, without a reconnect (mutes,
+    /// and grants that outlived a change of plan).
+    pub async fn set_can_publish(&self, room: &str, identity: &str, talk: bool) -> Result<()> {
+        use livekit_api::services::room::UpdateParticipantOptions;
+        let permission = livekit_protocol::ParticipantPermission {
+            can_subscribe: true,
+            can_publish: talk,
+            can_publish_data: true,
+            can_publish_sources: if talk {
+                vec![livekit_protocol::TrackSource::Microphone as i32]
+            } else {
+                vec![]
+            },
+            ..Default::default()
+        };
+        self.rooms
+            .update_participant(
+                room,
+                identity,
+                UpdateParticipantOptions {
+                    permission: Some(permission),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        tracing::info!(identity, room, talk, "updated publish permission");
+        Ok(())
+    }
+
+    /// Identities currently in a room.
+    pub async fn participants(&self, room: &str) -> Result<Vec<String>> {
+        Ok(self
+            .rooms
+            .list_participants(room)
+            .await?
+            .into_iter()
+            .map(|p| p.identity)
+            .collect())
+    }
+
     pub async fn remove_from_room(&self, room: &str, identity: &str) {
         if let Err(e) = self.try_remove_from_room(room, identity).await {
             // Not found just means they were not in this room.
@@ -165,40 +210,17 @@ impl Voice {
 mod tests {
     use super::*;
 
-    fn group(guests: bool) -> Group {
-        Group {
-            id: "g".into(),
-            name: "Wing Alpha".into(),
-            guests_may_talk: guests,
-        }
-    }
-
     #[test]
-    fn guests_listen_unless_group_is_open() {
+    fn room_names_round_trip() {
         assert_eq!(
-            access_for(AppRole::Guest, &group(false), false),
-            VoiceAccess::Listen
+            RoomRef::parse(&room_name("gr_1")),
+            Some(RoomRef::Group("gr_1".into()))
         );
         assert_eq!(
-            access_for(AppRole::Guest, &group(true), false),
-            VoiceAccess::Talk
+            RoomRef::parse(&broadcast_room("ch_1")),
+            Some(RoomRef::Broadcast("ch_1".into()))
         );
-    }
-
-    #[test]
-    fn members_talk_and_may_choose_to_monitor() {
-        assert_eq!(
-            access_for(AppRole::Member, &group(false), false),
-            VoiceAccess::Talk
-        );
-        assert_eq!(
-            access_for(AppRole::Member, &group(false), true),
-            VoiceAccess::Listen
-        );
-        assert_eq!(
-            access_for(AppRole::OrgAdmin, &group(false), false),
-            VoiceAccess::Talk
-        );
+        assert_eq!(RoomRef::parse("other"), None);
     }
 
     #[test]
