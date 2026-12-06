@@ -34,6 +34,8 @@ impl Api {
             http: reqwest::Client::builder()
                 .user_agent(concat!("fleetcomms-client/", env!("CARGO_PKG_VERSION")))
                 .timeout(std::time::Duration::from_secs(15))
+                // A redirect could move credentials off HTTPS or to another host.
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .expect("reqwest client"),
             server: server.trim_end_matches('/').to_string(),
@@ -185,14 +187,33 @@ impl Api {
         self.authed(|h| h.post(&url).json(&body)).await
     }
 
-    pub async fn logout(&mut self) -> Result<()> {
+    /// End this device's session on the server and forget it here. Returns
+    /// `true` only when the server confirmed the revocation; `false` when the
+    /// server no longer accepts the session at all (it was revoked or the
+    /// account was removed), so there is nothing left to end from this device.
+    pub async fn logout(&mut self) -> Result<bool> {
         let url = self.url("/auth/logout");
-        let token = self.access_token.clone().context("not signed in")?;
-        let resp = self.http.post(&url).bearer_auth(token).send().await?;
-        if !resp.status().is_success() && resp.status() != reqwest::StatusCode::UNAUTHORIZED {
-            bail!("the server did not confirm sign-out ({})", resp.status());
+        for attempt in 0..2 {
+            let token = self.access_token.clone().context("not signed in")?;
+            let resp = self.http.post(&url).bearer_auth(token).send().await?;
+            if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+                if attempt == 0 {
+                    // The access token may just have expired: get a fresh one and retry.
+                    match self.refresh().await {
+                        Ok(()) => continue,
+                        // refresh() forgets the session when the server rejects it.
+                        Err(_) if store::load_session()?.is_none() => return Ok(false),
+                        Err(e) => return Err(e),
+                    }
+                }
+                bail!("the server rejected a freshly refreshed session during sign-out");
+            }
+            if !resp.status().is_success() {
+                bail!("the server did not confirm sign-out ({})", resp.status());
+            }
+            store::clear_session()?;
+            return Ok(true);
         }
-        // Confirmed (or the session had already ended): forget it here too.
-        store::clear_session()
+        unreachable!("logout returns from inside the loop")
     }
 }

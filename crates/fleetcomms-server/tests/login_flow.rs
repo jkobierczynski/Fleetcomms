@@ -418,6 +418,18 @@ async fn discord_login_channels_voice_invites_and_removal() {
         .await;
     assert_eq!(refreshed.user.role, AppRole::Member);
     let (status, _, _) = api
+        .call("GET", "/me", Some(&session.access_token), None)
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "an access token minted for the old role must stop working"
+    );
+    let (status, _, _) = api
+        .call("GET", "/me", Some(&refreshed.access_token), None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = api
         .call(
             "POST",
             "/auth/refresh",

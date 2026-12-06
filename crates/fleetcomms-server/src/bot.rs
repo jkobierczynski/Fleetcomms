@@ -25,7 +25,22 @@ pub async fn remove_access(s: &AppState, user_id: &str, reason: &str) -> anyhow:
     let voice = s.voice.clone();
     let uid = user_id.to_string();
     tokio::spawn(async move { voice.kick_everywhere(&uid).await });
-    db::disable_user(&s.db, user_id).await?;
+    // Retry the database write a few times before reporting failure: a busy
+    // SQLite file should not leave a departed member with access.
+    let mut delay = std::time::Duration::from_millis(200);
+    let mut attempt = 0;
+    loop {
+        match db::disable_user(&s.db, user_id).await {
+            Ok(()) => break,
+            Err(e) if attempt < 6 => {
+                tracing::warn!(error = %e, user_id, "disabling account failed; retrying");
+                tokio::time::sleep(delay).await;
+                delay *= 2;
+                attempt += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
     db::audit(
         &s.db,
         "discord-bot",
@@ -48,7 +63,7 @@ pub async fn reconcile(s: &AppState, discord_id: &str) {
     if user.disabled {
         return;
     }
-    let checked_at = db::now();
+    let checked_at = db::stamp();
     let result = match s.discord.member_with_bot(discord_id).await {
         Ok(Membership::NotMember) => {
             remove_access(s, &user.id, "no longer in the Discord server").await

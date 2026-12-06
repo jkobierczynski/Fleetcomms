@@ -96,7 +96,10 @@ impl FromRequestParts<AppState> for AuthUser {
             .tokens
             .verify(token)
             .map_err(|_| ApiError::Unauthorized)?;
-        if !crate::db::session_is_active(&state.db, &claims.sid).await? {
+        // A token minted before a role change is refused, so the client
+        // refreshes and gets one with the current role.
+        let role = crate::db::active_session_role(&state.db, &claims.sid).await?;
+        if role != Some(claims.role) {
             return Err(ApiError::Unauthorized);
         }
         Ok(AuthUser(claims))

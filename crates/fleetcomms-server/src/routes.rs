@@ -111,7 +111,7 @@ async fn discord_callback_inner(s: &AppState, q: CallbackQuery) -> anyhow::Resul
 
     let user_token = s.discord.exchange_code(&code).await?;
     // Taken before asking Discord, so a removal that lands after this moment wins.
-    let checked_at = db::now();
+    let checked_at = db::stamp();
     let member = match s.discord.member_with_user_token(&user_token).await? {
         Membership::Member(m) => m,
         Membership::NotMember => {
@@ -292,7 +292,7 @@ async fn refresh(
     {
         let lock = s.user_lock(discord_id);
         let _held = lock.lock().await;
-        let checked_at = db::now();
+        let checked_at = db::stamp();
         match s.discord.member_with_bot(discord_id).await {
             Ok(Membership::Member(m)) => match s.discord.config().map_roles(&m.roles) {
                 Some(role) => {

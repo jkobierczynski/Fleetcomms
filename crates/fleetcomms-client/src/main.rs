@@ -153,7 +153,7 @@ async fn main() -> Result<()> {
                 return Ok(());
             }
             let ended = match api::Api::resume().await {
-                Ok(mut api) => api.logout().await.map(|()| true),
+                Ok(mut api) => api.logout().await,
                 // resume() deletes the saved session when the server rejects its refresh
                 // token. That proves this device can no longer use it, not that the
                 // server ended it (a rotated token may have been lost in transit).

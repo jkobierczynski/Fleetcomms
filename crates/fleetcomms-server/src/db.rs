@@ -24,6 +24,26 @@ pub async fn connect(url: &str) -> Result<Db> {
     Ok(pool)
 }
 
+/// A strictly increasing timestamp (milliseconds) for ordering membership
+/// observations. Take it before asking Discord: a check that started later saw
+/// state at least as fresh, and no two observations ever tie.
+pub fn stamp() -> i64 {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    static LAST: AtomicI64 = AtomicI64::new(0);
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let mut last = LAST.load(Ordering::Relaxed);
+    loop {
+        let next = now_ms.max(last + 1);
+        match LAST.compare_exchange_weak(last, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(actual) => last = actual,
+        }
+    }
+}
+
 pub fn now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -137,21 +157,24 @@ pub async fn upsert_discord_user(
         None => {
             sqlx::query(
                 "INSERT INTO users (id, discord_id, display_name, role, role_checked_at, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )
             .bind(&id)
             .bind(discord_id)
             .bind(display_name)
             .bind(role.as_str())
             .bind(checked_at)
+            .bind(now())
             .execute(&mut *tx)
             .await?;
         }
         Some(u) => {
+            // A check that started before the latest removal is stale, even if a
+            // fresher check has re-enabled the account since.
+            if u.disabled_at.is_some_and(|removed| removed >= checked_at) {
+                return Ok(None);
+            }
             if u.disabled {
-                if u.disabled_at.unwrap_or(i64::MAX) >= checked_at {
-                    return Ok(None);
-                }
                 // Rejoined after a removal: nothing from before may come back.
                 sqlx::query("UPDATE sessions SET revoked = 1 WHERE user_id = ?")
                     .bind(&id)
@@ -160,8 +183,8 @@ pub async fn upsert_discord_user(
             }
             // Never let an older observation overwrite a newer role.
             sqlx::query(
-                "UPDATE users SET display_name = ?2, disabled = 0, disabled_at = NULL,
-                     role = CASE WHEN role_checked_at <= ?4 THEN ?3 ELSE role END,
+                "UPDATE users SET display_name = ?2, disabled = 0,
+                     role = CASE WHEN role_checked_at < ?4 THEN ?3 ELSE role END,
                      role_checked_at = MAX(role_checked_at, ?4)
                  WHERE id = ?1",
             )
@@ -192,13 +215,14 @@ pub async fn create_local_user_tx(
     let t = now();
     sqlx::query(
         "INSERT INTO users (id, display_name, role, role_checked_at, device_public_key, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?4)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
     )
     .bind(&id)
     .bind(display_name)
     .bind(role.as_str())
-    .bind(t)
+    .bind(stamp())
     .bind(device_key)
+    .bind(t)
     .execute(&mut *tx)
     .await?;
     Ok(id)
@@ -243,7 +267,7 @@ pub async fn apply_role(
         .parse()
         .map_err(anyhow::Error::msg)?;
     let last_checked: i64 = row.try_get("role_checked_at")?;
-    if last_checked > checked_at {
+    if last_checked >= checked_at {
         return Ok(RoleChange::Stale);
     }
     sqlx::query(
@@ -285,7 +309,7 @@ pub async fn disable_user(db: &Db, id: &str) -> Result<()> {
     let mut tx = db.begin().await?;
     sqlx::query("UPDATE users SET disabled = 1, disabled_at = ?2 WHERE id = ?1")
         .bind(id)
-        .bind(now())
+        .bind(stamp())
         .execute(&mut *tx)
         .await?;
     sqlx::query("UPDATE sessions SET revoked = 1 WHERE user_id = ?")
@@ -366,16 +390,24 @@ pub async fn rotate_refresh(
     })
 }
 
-pub async fn session_is_active(db: &Db, session_id: &str) -> Result<bool> {
+/// The account's current role if the session is active, else `None`.
+pub async fn active_session_role(db: &Db, session_id: &str) -> Result<Option<AppRole>> {
     let row = sqlx::query(
-        "SELECT 1 FROM sessions s JOIN users u ON u.id = s.user_id
+        "SELECT u.role FROM sessions s JOIN users u ON u.id = s.user_id
          WHERE s.id = ? AND s.revoked = 0 AND s.expires_at > ? AND u.disabled = 0",
     )
     .bind(session_id)
     .bind(now())
     .fetch_optional(db)
     .await?;
-    Ok(row.is_some())
+    match row {
+        Some(r) => Ok(Some(
+            r.try_get::<String, _>("role")?
+                .parse()
+                .map_err(anyhow::Error::msg)?,
+        )),
+        None => Ok(None),
+    }
 }
 
 pub async fn revoke_session(db: &Db, session_id: &str) -> Result<()> {

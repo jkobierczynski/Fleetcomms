@@ -22,6 +22,8 @@ fn proof(code: &str) -> Result<(String, String)> {
 /// Log in with Discord. Opens the browser at the org server, which sends it on
 /// to Discord and finally back to our loopback listener with a one-time code.
 pub async fn discord(server: &str) -> Result<UserInfo> {
+    // Check the transport policy before the browser or a listener is involved.
+    let mut api = Api::new(server)?;
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .context("opening loopback listener")?;
@@ -50,7 +52,6 @@ pub async fn discord(server: &str) -> Result<UserInfo> {
         .context("timed out waiting for the browser sign-in")??;
 
     let (pk, sig) = proof(&code)?;
-    let mut api = Api::new(server)?;
     let session: SessionResponse = api
         .post_public(
             "/auth/exchange",

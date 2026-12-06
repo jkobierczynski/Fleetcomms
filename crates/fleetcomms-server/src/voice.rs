@@ -94,28 +94,44 @@ impl Voice {
         )
     }
 
-    /// Remove a user from every active room, retrying while the room list is
-    /// unavailable. Their sessions are already revoked by the time this runs;
-    /// the LiveKit webhook also drops them if they join with an older grant.
+    /// Remove a user from every room they are in. Keeps retrying (backing off to
+    /// once a minute, for up to a day) until LiveKit confirms they are in no room,
+    /// so an outage cannot leave a removed member connected. The LiveKit webhook
+    /// separately drops them if they join again with an older grant.
     pub async fn kick_everywhere(&self, identity: &str) {
+        let started = std::time::Instant::now();
         let mut delay = Duration::from_secs(1);
-        let rooms = loop {
-            match self.rooms.list_rooms(vec![]).await {
-                Ok(r) => break r,
-                Err(e) if delay <= Duration::from_secs(16) => {
-                    tracing::warn!(error = %e, identity, "could not list LiveKit rooms; retrying");
+        loop {
+            match self.try_kick_everywhere(identity).await {
+                Ok(()) => return,
+                Err(e) if started.elapsed() < Duration::from_secs(86_400) => {
+                    tracing::warn!(error = %e, identity, retry_in = ?delay, "could not clear user from LiveKit rooms; retrying");
                     tokio::time::sleep(delay).await;
-                    delay *= 2;
+                    delay = (delay * 2).min(Duration::from_secs(60));
                 }
                 Err(e) => {
-                    tracing::error!(error = %e, identity, "gave up removing user from LiveKit rooms");
+                    tracing::error!(error = %e, identity, "gave up removing user from LiveKit rooms after a day");
                     return;
                 }
             }
-        };
-        for room in rooms {
-            self.remove_from_room(&room.name, identity).await;
         }
+    }
+
+    /// One pass: find every room the user is in and remove them. Succeeds only
+    /// when every lookup and removal succeeded.
+    async fn try_kick_everywhere(&self, identity: &str) -> Result<()> {
+        for room in self.rooms.list_rooms(vec![]).await? {
+            let present = self
+                .rooms
+                .list_participants(&room.name)
+                .await?
+                .iter()
+                .any(|p| p.identity == identity);
+            if present {
+                self.try_remove_from_room(&room.name, identity).await?;
+            }
+        }
+        Ok(())
     }
 
     pub async fn remove_from_room(&self, room: &str, identity: &str) {
