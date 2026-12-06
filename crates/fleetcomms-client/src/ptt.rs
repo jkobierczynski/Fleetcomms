@@ -1,0 +1,185 @@
+//! Push-to-talk input for the command-line stage.
+//!
+//! This reads the terminal, so it only works while the terminal has focus.
+//! Build step 3 replaces it with Raw Input (`RIDEV_INPUTSINK`) and HID so PTT
+//! works while Star Citizen has focus, including VIRPIL buttons beyond 32.
+//!
+//! Windows consoles report key releases, so PTT is hold-to-talk there. Other
+//! terminals usually only report presses; then the key toggles transmit.
+
+use anyhow::{Result, bail};
+use crossterm::event::{
+    self, Event, KeyCode, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+};
+use crossterm::{execute, terminal};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use tokio::sync::mpsc;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Input {
+    TalkStart,
+    TalkStop,
+    Quit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Hold,
+    Toggle,
+}
+
+pub fn parse_key(s: &str) -> Result<KeyCode> {
+    let lower = s.to_ascii_lowercase();
+    Ok(match lower.as_str() {
+        "space" => KeyCode::Char(' '),
+        "tab" => KeyCode::Tab,
+        "enter" => KeyCode::Enter,
+        "backspace" => KeyCode::Backspace,
+        "insert" => KeyCode::Insert,
+        "home" => KeyCode::Home,
+        "end" => KeyCode::End,
+        "pageup" => KeyCode::PageUp,
+        "pagedown" => KeyCode::PageDown,
+        f if f.starts_with('f') && f.len() > 1 && f[1..].chars().all(|c| c.is_ascii_digit()) => {
+            KeyCode::F(f[1..].parse()?)
+        }
+        c if c.chars().count() == 1 => KeyCode::Char(c.chars().next().unwrap()),
+        _ => bail!(
+            "unknown key `{s}`: use a letter, a digit, space, tab, insert, home, end, pageup, pagedown or f1-f24"
+        ),
+    })
+}
+
+/// Puts the terminal back as it was.
+struct RawMode {
+    enhanced: bool,
+}
+
+impl Drop for RawMode {
+    fn drop(&mut self) {
+        if self.enhanced {
+            let _ = execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
+        }
+        let _ = terminal::disable_raw_mode();
+    }
+}
+
+/// The running PTT reader. Dropping it stops the reader thread, waits for it,
+/// and only then restores the terminal.
+pub struct Reader {
+    pub mode: Mode,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    _raw: RawMode,
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Shift turns 'v' into 'V'; the binding should not care.
+fn normalize(code: KeyCode) -> KeyCode {
+    match code {
+        KeyCode::Char(c) => KeyCode::Char(c.to_ascii_lowercase()),
+        other => other,
+    }
+}
+
+/// Read the terminal on a background thread and send PTT events.
+pub fn spawn(key: KeyCode, tx: mpsc::UnboundedSender<Input>) -> Result<Reader> {
+    let key = normalize(key);
+    terminal::enable_raw_mode()?;
+    let enhanced = !cfg!(windows)
+        && terminal::supports_keyboard_enhancement().unwrap_or(false)
+        && execute!(
+            std::io::stdout(),
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::REPORT_EVENT_TYPES)
+        )
+        .is_ok();
+    let raw = RawMode { enhanced };
+    let mode = if cfg!(windows) || enhanced {
+        Mode::Hold
+    } else {
+        Mode::Toggle
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let stop_flag = stop.clone();
+    let thread = std::thread::spawn(move || {
+        let mut talking = false;
+        while !stop_flag.load(Ordering::Relaxed) {
+            // Poll so the thread notices `stop` instead of blocking forever.
+            match event::poll(Duration::from_millis(50)) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(_) => break,
+            }
+            let Ok(Event::Key(k)) = event::read() else {
+                continue;
+            };
+            let code = normalize(k.code);
+            let ctrl_c = code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL);
+            let quit = ctrl_c || (code != key && matches!(code, KeyCode::Char('q') | KeyCode::Esc));
+            if quit && k.kind == KeyEventKind::Press {
+                let _ = tx.send(Input::Quit);
+                break;
+            }
+            if code != key {
+                continue; // Unbound keys are dropped here and never stored.
+            }
+            let next = match (mode, k.kind) {
+                (Mode::Hold, KeyEventKind::Press | KeyEventKind::Repeat) => true,
+                (Mode::Hold, KeyEventKind::Release) => false,
+                (Mode::Toggle, KeyEventKind::Press) => !talking,
+                (Mode::Toggle, _) => talking,
+            };
+            if next != talking {
+                talking = next;
+                let _ = tx.send(if talking {
+                    Input::TalkStart
+                } else {
+                    Input::TalkStop
+                });
+            }
+        }
+    });
+    Ok(Reader {
+        mode,
+        stop,
+        thread: Some(thread),
+        _raw: raw,
+    })
+}
+
+/// The key that leaves the room, given the PTT binding.
+pub fn leave_key(ptt: KeyCode) -> &'static str {
+    if normalize(ptt) == KeyCode::Char('q') {
+        "Esc"
+    } else {
+        "q"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_keys() {
+        assert_eq!(parse_key("space").unwrap(), KeyCode::Char(' '));
+        assert_eq!(parse_key("F13").unwrap(), KeyCode::F(13));
+        assert_eq!(parse_key("v").unwrap(), KeyCode::Char('v'));
+        assert!(parse_key("hyperspace").is_err());
+        assert_eq!(normalize(KeyCode::Char('V')), KeyCode::Char('v'));
+        assert_eq!(leave_key(KeyCode::Char('q')), "Esc");
+        assert_eq!(leave_key(KeyCode::Char(' ')), "q");
+    }
+}

@@ -1,0 +1,5 @@
+target
+.git
+deploy/.env
+deploy/fleetcomms.toml
+deploy/data

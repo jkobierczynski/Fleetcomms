@@ -1,0 +1,210 @@
+//! Fleetcomms client, command-line stage (build step 1 and 2 of the design):
+//! sign in with Discord or an invite code, list channels, and join a group's
+//! voice room with push-to-talk.
+
+mod api;
+mod login;
+mod ptt;
+mod store;
+mod voice;
+
+use anyhow::{Result, bail};
+use clap::{Parser, Subcommand};
+use fleetcomms_proto::AppRole;
+
+#[derive(Parser)]
+#[command(name = "fleetcomms", version, about = "Fleetcomms voice client")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Sign in with Discord.
+    Login {
+        /// Org server URL, e.g. https://comms.example.org
+        #[arg(long, env = "FLEETCOMMS_SERVER")]
+        server: String,
+    },
+    /// Sign in with an invite code (no Discord needed).
+    Redeem {
+        #[arg(long, env = "FLEETCOMMS_SERVER")]
+        server: String,
+        code: String,
+        /// Name others will see.
+        #[arg(long)]
+        name: String,
+    },
+    /// Show who you are signed in as.
+    Whoami,
+    /// List channels and their groups.
+    Channels,
+    /// Join a group's voice room.
+    Join {
+        /// Group id (see `fleetcomms channels`), or "Channel/Group" by name.
+        group: String,
+        /// Monitor without transmitting.
+        #[arg(long)]
+        listen_only: bool,
+        /// Push-to-talk key: a letter, digit, space, insert, pageup, f13...
+        #[arg(long, default_value = "space")]
+        ptt: String,
+    },
+    /// Issue an invite code (Fleet command and Org admins).
+    Invite {
+        #[arg(long, default_value = "guest")]
+        role: AppRole,
+        #[arg(long, default_value_t = 48)]
+        hours: u32,
+    },
+    /// Create a channel with groups (Org admins), e.g. `create-channel "Op Night" "Command net" "Wing Alpha"`.
+    CreateChannel { name: String, groups: Vec<String> },
+    /// Sign out and end this device's session on the server.
+    Logout {
+        /// Only forget the session on this PC (when the server is unreachable).
+        #[arg(long)]
+        local: bool,
+    },
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            // WebRTC logs every unreachable network adapter as an error; keep that
+            // out of the terminal unless asked for (RUST_LOG=libwebrtc=warn).
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "warn,libwebrtc=off".into()),
+        )
+        .with_writer(std::io::stderr)
+        .init();
+
+    match Cli::parse().cmd {
+        Cmd::Login { server } => {
+            let u = login::discord(&server).await?;
+            print_user(&u);
+        }
+        Cmd::Redeem { server, code, name } => {
+            let u = login::invite(&server, &code, &name).await?;
+            print_user(&u);
+        }
+        Cmd::Whoami => {
+            let api = api::Api::resume().await?;
+            println!("server: {}", api.server());
+            print_user(api.user().expect("resumed"));
+        }
+        Cmd::Channels => {
+            let mut api = api::Api::resume().await?;
+            let chans = api.channels().await?;
+            if chans.is_empty() {
+                println!("No channels yet.");
+            }
+            for c in chans {
+                println!("{}  ({})", c.name, c.id);
+                for g in c.groups {
+                    let guests = if g.guests_may_talk {
+                        "  [guests may talk]"
+                    } else {
+                        ""
+                    };
+                    println!("  - {}  ({}){guests}", g.name, g.id);
+                }
+            }
+        }
+        Cmd::Join {
+            group,
+            listen_only,
+            ptt,
+        } => {
+            let mut api = api::Api::resume().await?;
+            let group_id = resolve_group(&mut api, &group).await?;
+            voice::join(
+                &mut api,
+                voice::JoinOptions {
+                    group_id,
+                    listen_only,
+                    ptt_key: ptt,
+                },
+            )
+            .await?;
+        }
+        Cmd::Invite { role, hours } => {
+            let mut api = api::Api::resume().await?;
+            let inv = api.create_invite(role, hours).await?;
+            println!("{}  ({}, valid {hours}h, single use)", inv.code, inv.role);
+        }
+        Cmd::CreateChannel { name, groups } => {
+            let mut api = api::Api::resume().await?;
+            let ch = api.create_channel(&name).await?;
+            println!("created channel {} ({})", ch.name, ch.id);
+            for g in groups {
+                match api.create_group(&ch.id, &g, false).await {
+                    Ok(gr) => println!("  - {} ({})", gr.name, gr.id),
+                    Err(e) => bail!(
+                        "group \"{g}\" was not created: {e}. The channel and the groups above exist."
+                    ),
+                }
+            }
+        }
+        Cmd::Logout { local } => {
+            if local {
+                store::clear_session()?;
+                println!(
+                    "Forgot the session on this PC. It stays valid on the server until it expires."
+                );
+                return Ok(());
+            }
+            let ended = match api::Api::resume().await {
+                Ok(mut api) => api.logout().await,
+                // resume() deletes the saved session when the server rejects its refresh
+                // token. That proves this device can no longer use it, not that the
+                // server ended it (a rotated token may have been lost in transit).
+                Err(_) if store::load_session()?.is_none() => Ok(false),
+                Err(e) => Err(e),
+            };
+            match ended {
+                Ok(true) => println!("Signed out. This device's session has ended on the server."),
+                Ok(false) => println!(
+                    "Signed out on this PC. The server did not confirm that this device's session \
+                     ended, and this PC can no longer use it. Any server-side remainder expires when \
+                     its refresh token does (set by the server's refresh_token_ttl_days)."
+                ),
+                Err(e) => bail!(
+                    "could not end the session on the server: {e}\n\
+                     Your session is still saved. Run `fleetcomms logout` again when the server is reachable, \
+                     or `fleetcomms logout --local` to only forget it on this PC."
+                ),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn print_user(u: &fleetcomms_proto::UserInfo) {
+    println!("Signed in as {} ({}, {})", u.display_name, u.role, u.id);
+    if let Some(fp) = &u.key_fingerprint {
+        println!("Device key fingerprint: {fp}");
+    }
+}
+
+/// Accept a group id or "Channel/Group" by name (case-insensitive).
+async fn resolve_group(api: &mut api::Api, input: &str) -> Result<String> {
+    if input.starts_with("gr_") {
+        return Ok(input.to_string());
+    }
+    let Some((ch, gr)) = input.split_once('/') else {
+        bail!("give a group id (gr_...) or \"Channel/Group\"");
+    };
+    for c in api.channels().await? {
+        if c.name.eq_ignore_ascii_case(ch.trim())
+            && let Some(g) = c
+                .groups
+                .iter()
+                .find(|g| g.name.eq_ignore_ascii_case(gr.trim()))
+        {
+            return Ok(g.id.clone());
+        }
+    }
+    bail!("no group \"{input}\"; see `fleetcomms channels`")
+}

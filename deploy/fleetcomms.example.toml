@@ -1,0 +1,55 @@
+# Fleetcomms org server configuration.
+# Secrets are best set through environment variables (see .env.example);
+# values here are used only when the matching variable is unset.
+
+# Public HTTPS address of the org server. Add "<public_url>/auth/discord/callback"
+# as a redirect URI in the Discord developer portal (OAuth2 > Redirects).
+public_url = "https://comms.example.org"
+database_url = "sqlite:///data/fleetcomms.db"
+# Only Caddy (same host) talks to the server directly.
+bind = "127.0.0.1:8080"
+access_token_ttl_secs = 600
+refresh_token_ttl_days = 30
+
+[discord]
+client_id = "123456789012345678"
+# The org's Discord server id (right-click the server icon > Copy Server ID).
+guild_id = "123456789012345678"
+# Role for guild members holding none of the roles below. Remove to refuse them.
+unmapped_role = "guest"
+
+# Discord role id -> app role. A member gets the highest matching role.
+# App roles: org_admin, fleet_command, group_lead, member, guest.
+[[discord.roles]]
+name = "Officer"
+discord_role_id = "111111111111111111"
+app_role = "org_admin"
+
+[[discord.roles]]
+name = "Fleet command"
+discord_role_id = "222222222222222222"
+app_role = "fleet_command"
+
+[[discord.roles]]
+name = "Wing lead"
+discord_role_id = "333333333333333333"
+app_role = "group_lead"
+
+[[discord.roles]]
+name = "Member"
+discord_role_id = "444444444444444444"
+app_role = "member"
+
+[[discord.roles]]
+name = "Ally"
+discord_role_id = "555555555555555555"
+app_role = "guest"
+
+[livekit]
+# What clients connect to.
+url = "wss://livekit.example.org"
+# What this server uses for the LiveKit server API (same host, see docker-compose.yml).
+api_url = "http://127.0.0.1:7880"
+api_key = "fleetcomms"
+# Join grants only need to last until the client connects.
+token_ttl_secs = 120

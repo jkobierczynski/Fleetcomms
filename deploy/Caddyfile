@@ -1,0 +1,8 @@
+# Replace both domains with yours; point their DNS A records at the VPS.
+comms.example.org {
+	reverse_proxy 127.0.0.1:8080
+}
+
+livekit.example.org {
+	reverse_proxy 127.0.0.1:7880
+}

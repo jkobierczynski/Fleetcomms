@@ -1,0 +1,37 @@
+[package]
+name = "fleetcomms-server"
+description = "Fleetcomms org server: Discord login, role mapping, invite codes and LiveKit tokens"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fleetcomms-proto.workspace = true
+anyhow.workspace = true
+axum = "0.8"
+base64.workspace = true
+clap.workspace = true
+ed25519-dalek.workspace = true
+jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto"] }
+livekit-api = { version = "0.12", default-features = false, features = ["services", "access-token", "webhooks", "rustls-tls-webpki-roots"] }
+livekit-protocol = "0.10"
+rand.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serenity = { version = "0.12", default-features = false, features = ["client", "gateway", "model", "rustls_backend"] }
+sha2.workspace = true
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
+thiserror.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tower-http = { version = "0.6", features = ["trace"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }
+url = "2"

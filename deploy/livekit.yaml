@@ -1,0 +1,20 @@
+# LiveKit SFU. Keys come from LIVEKIT_KEYS in docker-compose.yml.
+port: 7880
+bind_addresses: ["127.0.0.1"]   # signaling is reached through Caddy
+rtc:
+  tcp_port: 7881                # fallback for players behind strict UDP firewalls
+  port_range_start: 50000
+  port_range_end: 50200         # plenty for an org; open these UDP ports in the VPS firewall
+  use_external_ip: true
+room:
+  empty_timeout: 300
+  # Voice only: one microphone per participant, no video.
+  max_participants: 100
+# Tell the org server when someone joins, so an account removed after its
+# voice grant was issued is dropped from the room at once.
+webhook:
+  api_key: fleetcomms
+  urls:
+    - http://127.0.0.1:8080/livekit/webhook
+logging:
+  level: info
