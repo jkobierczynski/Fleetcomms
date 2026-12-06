@@ -1,6 +1,6 @@
 //! The Windows overlay window.
 
-use crate::{Options, View, metrics, position, size_for, visible_rows};
+use crate::{Options, View, metrics, size_for, visible_rows};
 use anyhow::{Result, bail};
 use std::sync::{Arc, Mutex, mpsc};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
@@ -306,7 +306,7 @@ unsafe fn paint(
         let mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
         let _ = GetMonitorInfoW(mon, &mut mi);
         let r = mi.rcWork;
-        let (x, y) = position(options.corner, (r.left, r.top, r.right, r.bottom), w, h, s);
+        let (x, y) = options.place((r.left, r.top, r.right, r.bottom), w, h, s);
 
         let dc = CreateCompatibleDC(None);
         let bmi = BITMAPINFO {
@@ -448,7 +448,7 @@ unsafe fn paint(
             let blend = BLENDFUNCTION {
                 BlendOp: AC_SRC_OVER as u8,
                 BlendFlags: 0,
-                SourceConstantAlpha: 255,
+                SourceConstantAlpha: crate::alpha(options.opacity),
                 AlphaFormat: AC_SRC_ALPHA as u8,
             };
             UpdateLayeredWindow(

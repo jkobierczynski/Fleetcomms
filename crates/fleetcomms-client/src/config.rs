@@ -21,9 +21,22 @@ pub struct OverlaySettings {
     /// top-left, top-right, bottom-left or bottom-right.
     #[serde(default = "top_left")]
     pub corner: String,
+    /// Exact top-left position in screen pixels; overrides `corner` when
+    /// both are set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<i32>,
+    /// 1.0 is solid, 0.2 is the most see-through.
+    #[serde(default = "solid")]
+    pub opacity: f32,
     /// Keep the overlay out of screenshots, recordings and streams.
     #[serde(default)]
     pub hide_from_capture: bool,
+}
+
+fn solid() -> f32 {
+    1.0
 }
 
 fn yes() -> bool {
@@ -39,6 +52,9 @@ impl Default for OverlaySettings {
         Self {
             enabled: true,
             corner: top_left(),
+            x: None,
+            y: None,
+            opacity: solid(),
             hide_from_capture: false,
         }
     }
@@ -50,13 +66,31 @@ impl OverlaySettings {
         if !self.enabled {
             return Ok(None);
         }
-        Ok(Some(fleetcomms_overlay::Options {
+        Ok(Some(self.validated()?))
+    }
+
+    /// The settings as overlay options, whether or not it is enabled.
+    pub fn validated(&self) -> Result<fleetcomms_overlay::Options> {
+        if !(fleetcomms_overlay::MIN_OPACITY..=1.0).contains(&self.opacity) {
+            anyhow::bail!(
+                "overlay opacity must be between {} and 1.0",
+                fleetcomms_overlay::MIN_OPACITY
+            );
+        }
+        let at = match (self.x, self.y) {
+            (Some(x), Some(y)) => Some((x, y)),
+            (None, None) => None,
+            _ => anyhow::bail!("set both overlay x and y, or neither"),
+        };
+        Ok(fleetcomms_overlay::Options {
             corner: self
                 .corner
                 .parse()
                 .context("bad overlay corner in client.toml")?,
+            at,
+            opacity: self.opacity,
             hide_from_capture: self.hide_from_capture,
-        }))
+        })
     }
 }
 
@@ -139,5 +173,15 @@ mod tests {
         let o = br.overlay.options().unwrap().unwrap();
         assert_eq!(o.corner, fleetcomms_overlay::Corner::BottomRight);
         assert!(o.hide_from_capture);
+        assert_eq!(o.opacity, 1.0);
+        assert_eq!(o.at, None);
+        let placed: Config = toml::from_str("[overlay]\nx = 1500\ny = 300\nopacity = 0.6").unwrap();
+        let o = placed.overlay.options().unwrap().unwrap();
+        assert_eq!(o.at, Some((1500, 300)));
+        assert_eq!(o.opacity, 0.6);
+        let half: Config = toml::from_str("[overlay]\nx = 10").unwrap();
+        assert!(half.overlay.options().is_err());
+        let faint: Config = toml::from_str("[overlay]\nopacity = 0.05").unwrap();
+        assert!(faint.overlay.options().is_err());
     }
 }

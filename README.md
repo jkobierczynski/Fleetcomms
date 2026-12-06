@@ -45,14 +45,15 @@ fleetcomms invite --role guest --hours 48               # Fleet command and Org 
 
 While you are in a room, a small click-through roster sits in a corner of the screen, on top of the game: everyone in the room, with the people talking (you included, while you hold PTT) highlighted in green. Run Star Citizen in **borderless windowed** mode; nothing can be drawn over exclusive fullscreen. Settings live in `client.toml` (in `%APPDATA%\Fleetcomms\fleetcomms\config`):
 
-```toml
-[overlay]
-enabled = true
-corner = "top-left"          # top-right, bottom-left, bottom-right
-hide_from_capture = false    # true keeps it out of screenshots and streams
+```sh
+fleetcomms overlay --x 1500 --y 300       # exact position in screen pixels (0,0 = main screen top-left)
+fleetcomms overlay --corner top-right     # or snap to a corner
+fleetcomms overlay --opacity 0.6          # 1.0 solid, down to 0.2 very see-through
+fleetcomms overlay --hide-from-capture true   # keep it out of screenshots and streams
+fleetcomms overlay --enabled false        # switch it off
 ```
 
-`fleetcomms join ... --no-overlay` skips it once.
+Each change is saved and shows an 8-second preview, so run it with the game open to place the overlay. The same settings can be edited in `client.toml` under `[overlay]` (`x`, `y`, `corner`, `opacity`, `hide_from_capture`, `enabled`). `fleetcomms join ... --no-overlay` skips it once.
 
 ## Develop
 

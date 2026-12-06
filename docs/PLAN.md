@@ -59,7 +59,7 @@ launcher; steps 5 to 7 make it a real Discord replacement.
 
 - [x] `fleetcomms-overlay` crate: a layered, click-through, topmost, no-activate tool window on its own thread, drawn with Direct2D/DirectWrite into a per-pixel-alpha bitmap and shown with `UpdateLayeredWindow` (simpler than DirectComposition for a small roster that changes a few times a second). Per-monitor DPI aware; topmost is re-asserted every 2 s.
 - [x] Roster with speaking highlights from LiveKit active-speaker events; your own row follows push-to-talk instead of the mic level, since it reacts at once.
-- [x] Corner, on/off and `WDA_EXCLUDEFROMCAPTURE` in `client.toml`; `join --no-overlay`. Borderless windowed required.
+- [x] Corner or exact x/y position, opacity (0.2 to 1.0), on/off and `WDA_EXCLUDEFROMCAPTURE` in `client.toml`; `fleetcomms overlay` sets them and shows a preview; `join --no-overlay`. Borderless windowed required.
 - [ ] Check it in game: readable, stays on top, never steals focus or clicks.
 
 ### Step 5: Groups with per-net PTT and the Fleet command admin panel

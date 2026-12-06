@@ -70,6 +70,32 @@ enum Cmd {
         #[arg(long, conflicts_with = "add")]
         clear: bool,
     },
+    /// Change the in-game overlay: position, translucency, on/off. Shows a
+    /// preview for a few seconds so you can check it over the game.
+    Overlay {
+        /// Snap to a corner: top-left, top-right, bottom-left, bottom-right
+        /// (clears an exact position).
+        #[arg(long)]
+        corner: Option<fleetcomms_overlay::Corner>,
+        /// Exact position of the top-left corner in screen pixels (0,0 is the
+        /// main screen's top-left). Give both --x and --y.
+        #[arg(long, requires = "y", allow_hyphen_values = true)]
+        x: Option<i32>,
+        #[arg(long, requires = "x", allow_hyphen_values = true)]
+        y: Option<i32>,
+        /// 1.0 solid down to 0.2 very see-through.
+        #[arg(long)]
+        opacity: Option<f32>,
+        /// Keep the overlay out of screenshots and streams.
+        #[arg(long)]
+        hide_from_capture: Option<bool>,
+        /// Show the overlay while in a room.
+        #[arg(long)]
+        enabled: Option<bool>,
+        /// Save without showing the preview.
+        #[arg(long)]
+        no_preview: bool,
+    },
     /// Issue an invite code (Fleet command and Org admins).
     Invite {
         #[arg(long, default_value = "guest")]
@@ -157,6 +183,56 @@ async fn main() -> Result<()> {
             .await?;
         }
         Cmd::Bind { add, show, clear } => bind(add, show, clear).await?,
+        Cmd::Overlay {
+            corner,
+            x,
+            y,
+            opacity,
+            hide_from_capture,
+            enabled,
+            no_preview,
+        } => {
+            let mut cfg = config::Config::load()?;
+            let o = &mut cfg.overlay;
+            if let Some(c) = corner {
+                o.corner = c.to_string();
+                o.x = None;
+                o.y = None;
+            }
+            if let (Some(x), Some(y)) = (x, y) {
+                o.x = Some(x);
+                o.y = Some(y);
+            }
+            if let Some(v) = opacity {
+                o.opacity = v;
+            }
+            if let Some(v) = hide_from_capture {
+                o.hide_from_capture = v;
+            }
+            if let Some(v) = enabled {
+                o.enabled = v;
+            }
+            let opts = o.validated()?;
+            cfg.save()?;
+            let o = &cfg.overlay;
+            match opts.at {
+                Some((x, y)) => println!("Overlay at x={x}, y={y}"),
+                None => println!("Overlay in the {} corner", opts.corner),
+            }
+            println!(
+                "opacity {:.2}, {}, {}",
+                opts.opacity,
+                if o.hide_from_capture {
+                    "hidden from capture"
+                } else {
+                    "visible in capture"
+                },
+                if o.enabled { "on" } else { "off" }
+            );
+            if !no_preview {
+                preview(opts).await?;
+            }
+        }
         Cmd::Invite { role, hours } => {
             let mut api = api::Api::resume().await?;
             let inv = api.create_invite(role, hours).await?;
@@ -206,6 +282,28 @@ async fn main() -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+/// Show the overlay with sample names for a few seconds.
+async fn preview(opts: fleetcomms_overlay::Options) -> Result<()> {
+    let ov = fleetcomms_overlay::Overlay::start(opts)?;
+    let row = |name: &str, speaking: bool, is_me: bool| fleetcomms_overlay::Row {
+        name: name.into(),
+        speaking,
+        is_me,
+    };
+    ov.show(fleetcomms_overlay::View {
+        title: "Preview/Wing Alpha".into(),
+        rows: vec![
+            row("You", false, true),
+            row("Wingman", true, false),
+            row("Lead", false, false),
+        ],
+    });
+    println!("Showing a preview for 8 seconds...");
+    tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+    drop(ov);
     Ok(())
 }
 

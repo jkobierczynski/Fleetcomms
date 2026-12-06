@@ -54,12 +54,45 @@ impl std::fmt::Display for Corner {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Options {
     pub corner: Corner,
+    /// Exact top-left position in screen pixels (the main screen's top-left
+    /// is 0,0). Overrides `corner` when set.
+    pub at: Option<(i32, i32)>,
+    /// 1.0 is solid; lower values let the game show through. Kept between
+    /// [`MIN_OPACITY`] and 1.0 so the overlay never disappears by accident.
+    pub opacity: f32,
     /// Keep the overlay out of screenshots, recordings and streams
     /// (`WDA_EXCLUDEFROMCAPTURE`, Windows 10 2004 and later).
     pub hide_from_capture: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            corner: Corner::TopLeft,
+            at: None,
+            opacity: 1.0,
+            hide_from_capture: false,
+        }
+    }
+}
+
+pub const MIN_OPACITY: f32 = 0.2;
+
+/// The window-wide alpha (0-255) for an opacity setting.
+pub fn alpha(opacity: f32) -> u8 {
+    let o = if opacity.is_finite() { opacity } else { 1.0 };
+    (o.clamp(MIN_OPACITY, 1.0) * 255.0).round() as u8
+}
+
+impl Options {
+    /// Where a `w`×`h` overlay goes, given the main screen's work area.
+    pub fn place(&self, work: (i32, i32, i32, i32), w: i32, h: i32, scale: f32) -> (i32, i32) {
+        self.at
+            .unwrap_or_else(|| position(self.corner, work, w, h, scale))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -192,6 +225,20 @@ mod tests {
         assert_eq!(more, 30 - (MAX_ROWS - 1));
         let v = view(3);
         assert_eq!(visible_rows(&v), (&v.rows[..], 0));
+    }
+
+    #[test]
+    fn opacity_and_exact_position() {
+        assert_eq!(alpha(1.0), 255);
+        assert_eq!(alpha(0.5), 128);
+        assert_eq!(alpha(0.0), alpha(MIN_OPACITY));
+        assert_eq!(alpha(7.0), 255);
+        assert_eq!(alpha(f32::NAN), 255);
+        let work = (0, 0, 1920, 1040);
+        let mut o = Options::default();
+        assert_eq!(o.place(work, 240, 88, 1.0), (16, 16));
+        o.at = Some((1500, 300));
+        assert_eq!(o.place(work, 240, 88, 1.0), (1500, 300));
     }
 
     #[test]
