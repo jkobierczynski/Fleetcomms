@@ -515,7 +515,11 @@ async fn livekit_webhook(
     let allowed = matches!(db::get_user(&s.db, &p.identity).await?, Some(u) if !u.disabled);
     if !allowed {
         tracing::warn!(identity = %p.identity, room = %room.name, "removed account joined a room; removing it");
-        s.voice.remove_from_room(&room.name, &p.identity).await;
+        // Answer with an error if LiveKit refuses, so the failure is visible and
+        // LiveKit's webhook retry gets another go.
+        s.voice
+            .try_remove_from_room(&room.name, &p.identity)
+            .await?;
         db::audit(
             &s.db,
             "livekit",

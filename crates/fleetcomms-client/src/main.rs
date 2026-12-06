@@ -153,13 +153,20 @@ async fn main() -> Result<()> {
                 return Ok(());
             }
             let ended = match api::Api::resume().await {
-                Ok(mut api) => api.logout().await,
-                // resume() deletes the saved session when the server says it already ended.
-                Err(_) if store::load_session()?.is_none() => Ok(()),
+                Ok(mut api) => api.logout().await.map(|()| true),
+                // resume() deletes the saved session when the server rejects its refresh
+                // token. That proves this device can no longer use it, not that the
+                // server ended it (a rotated token may have been lost in transit).
+                Err(_) if store::load_session()?.is_none() => Ok(false),
                 Err(e) => Err(e),
             };
             match ended {
-                Ok(()) => println!("Signed out. This device's session has ended on the server."),
+                Ok(true) => println!("Signed out. This device's session has ended on the server."),
+                Ok(false) => println!(
+                    "Signed out on this PC. The server no longer accepts this device's session, \
+                     but could not confirm it ended; it expires on its own within 30 days. \
+                     To end every session at once, ask an Org admin."
+                ),
                 Err(e) => bail!(
                     "could not end the session on the server: {e}\n\
                      Your session is still saved. Run `fleetcomms logout` again when the server is reachable, \

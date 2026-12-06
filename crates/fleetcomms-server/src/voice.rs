@@ -119,11 +119,16 @@ impl Voice {
     }
 
     pub async fn remove_from_room(&self, room: &str, identity: &str) {
-        match self.rooms.remove_participant(room, identity).await {
-            Ok(()) => tracing::info!(identity, room, "removed from room"),
+        if let Err(e) = self.try_remove_from_room(room, identity).await {
             // Not found just means they were not in this room.
-            Err(e) => tracing::debug!(error = %e, identity, room, "remove_participant"),
+            tracing::debug!(error = %e, identity, room, "remove_participant");
         }
+    }
+
+    pub async fn try_remove_from_room(&self, room: &str, identity: &str) -> Result<()> {
+        self.rooms.remove_participant(room, identity).await?;
+        tracing::info!(identity, room, "removed from room");
+        Ok(())
     }
 
     /// Verify and decode a webhook call from LiveKit.

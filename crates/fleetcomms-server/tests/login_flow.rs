@@ -469,7 +469,19 @@ async fn discord_login_channels_voice_invites_and_removal() {
         "participant": {"identity": "discord:42"},
     })
     .to_string();
+    // No LiveKit runs in this test, so the removal call fails: that must surface
+    // as an error (LiveKit retries the webhook), not as a silent success.
     let (status, _, _) = api.webhook(&body, Some(&signed_webhook(&body))).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    // An enabled account joining is left alone without calling LiveKit.
+    let ok_body = json!({
+        "event": "participant_joined",
+        "id": "ev2",
+        "room": {"name": "fc_x"},
+        "participant": {"identity": guest.user.id},
+    })
+    .to_string();
+    let (status, _, _) = api.webhook(&ok_body, Some(&signed_webhook(&ok_body))).await;
     assert_eq!(status, StatusCode::OK);
     let (status, _, _) = api.webhook(&body, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
