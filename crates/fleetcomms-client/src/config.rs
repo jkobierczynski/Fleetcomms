@@ -1,4 +1,4 @@
-//! Client settings that are not secret: push-to-talk bindings.
+//! Client settings that are not secret: push-to-talk bindings and the overlay.
 //! Stored as `client.toml` next to the session files.
 
 use anyhow::{Context, Result};
@@ -9,6 +9,55 @@ use serde::{Deserialize, Serialize};
 pub struct Config {
     #[serde(default)]
     pub ptt: Ptt,
+    #[serde(default)]
+    pub overlay: OverlaySettings,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct OverlaySettings {
+    /// Show the in-game roster while in a voice room.
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    /// top-left, top-right, bottom-left or bottom-right.
+    #[serde(default = "top_left")]
+    pub corner: String,
+    /// Keep the overlay out of screenshots, recordings and streams.
+    #[serde(default)]
+    pub hide_from_capture: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn top_left() -> String {
+    "top-left".into()
+}
+
+impl Default for OverlaySettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            corner: top_left(),
+            hide_from_capture: false,
+        }
+    }
+}
+
+impl OverlaySettings {
+    /// The overlay options, or `None` when it is switched off.
+    pub fn options(&self) -> Result<Option<fleetcomms_overlay::Options>> {
+        if !self.enabled {
+            return Ok(None);
+        }
+        Ok(Some(fleetcomms_overlay::Options {
+            corner: self
+                .corner
+                .parse()
+                .context("bad overlay corner in client.toml")?,
+            hide_from_capture: self.hide_from_capture,
+        }))
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -81,5 +130,14 @@ mod tests {
         assert_eq!(back.bindings().unwrap(), b);
         let empty: Config = toml::from_str("").unwrap();
         assert!(empty.bindings().unwrap().is_empty());
+        assert!(empty.overlay.options().unwrap().is_some());
+        let off: Config = toml::from_str("[overlay]\nenabled = false").unwrap();
+        assert!(off.overlay.options().unwrap().is_none());
+        let br: Config =
+            toml::from_str("[overlay]\ncorner = \"bottom-right\"\nhide_from_capture = true")
+                .unwrap();
+        let o = br.overlay.options().unwrap().unwrap();
+        assert_eq!(o.corner, fleetcomms_overlay::Corner::BottomRight);
+        assert!(o.hide_from_capture);
     }
 }

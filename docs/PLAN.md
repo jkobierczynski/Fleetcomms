@@ -55,11 +55,12 @@ launcher; steps 5 to 7 make it a real Discord replacement.
 - [x] `fleetcomms bind` ("press the button you want", Esc cancels), `--add`, `--show`, `--clear`; bindings in `client.toml`. Several bindings: talking while any is held.
 - [ ] Try it in game with a VIRPIL or VKB stick and with Star Citizen in focus.
 
-### Step 4: Overlay roster with speaking indicators
+### Step 4: Overlay roster with speaking indicators — **in progress**
 
-- Win32 layered, click-through, topmost, no-activate tool window drawn with DirectComposition + Direct2D/DirectWrite (`windows-rs`).
-- Roster with speaking highlights from LiveKit active-speaker events plus local mic level.
-- Optional `WDA_EXCLUDEFROMCAPTURE` toggle for streamers. Borderless windowed required.
+- [x] `fleetcomms-overlay` crate: a layered, click-through, topmost, no-activate tool window on its own thread, drawn with Direct2D/DirectWrite into a per-pixel-alpha bitmap and shown with `UpdateLayeredWindow` (simpler than DirectComposition for a small roster that changes a few times a second). Per-monitor DPI aware; topmost is re-asserted every 2 s.
+- [x] Roster with speaking highlights from LiveKit active-speaker events; your own row follows push-to-talk instead of the mic level, since it reacts at once.
+- [x] Corner, on/off and `WDA_EXCLUDEFROMCAPTURE` in `client.toml`; `join --no-overlay`. Borderless windowed required.
+- [ ] Check it in game: readable, stays on top, never steals focus or clicks.
 
 ### Step 5: Groups with per-net PTT and the Fleet command admin panel
 

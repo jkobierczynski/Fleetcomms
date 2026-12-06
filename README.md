@@ -43,6 +43,17 @@ fleetcomms invite --role guest --hours 48               # Fleet command and Org 
 
 `fleetcomms bind` saves a push-to-talk button that works while the game has focus: any keyboard key, the middle or side mouse buttons, or any joystick, throttle or pedal button (VIRPIL and VKB buttons above 32 included). `bind --add` adds a second one, `bind --show` lists them, `bind --clear` removes them. Without a binding, `join` falls back to a terminal key (`--ptt space`) that only works while the terminal has focus. The input thread only reacts to the bound buttons; nothing else is logged or stored.
 
+While you are in a room, a small click-through roster sits in a corner of the screen, on top of the game: everyone in the room, with the people talking (you included, while you hold PTT) highlighted in green. Run Star Citizen in **borderless windowed** mode; nothing can be drawn over exclusive fullscreen. Settings live in `client.toml` (in `%APPDATA%\Fleetcomms\fleetcomms\config`):
+
+```toml
+[overlay]
+enabled = true
+corner = "top-left"          # top-right, bottom-left, bottom-right
+hide_from_capture = false    # true keeps it out of screenshots and streams
+```
+
+`fleetcomms join ... --no-overlay` skips it once.
+
 ## Develop
 
 ```sh

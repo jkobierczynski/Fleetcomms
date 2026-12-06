@@ -53,6 +53,9 @@ enum Cmd {
         /// this window has focus.
         #[arg(long)]
         ptt: Option<String>,
+        /// Do not show the in-game overlay this time.
+        #[arg(long)]
+        no_overlay: bool,
     },
     /// Set the push-to-talk button: press any key, mouse button or joystick
     /// button. It then works while the game has focus.
@@ -132,7 +135,13 @@ async fn main() -> Result<()> {
             group,
             listen_only,
             ptt,
+            no_overlay,
         } => {
+            let overlay = if no_overlay {
+                None
+            } else {
+                config::Config::load()?.overlay.options()?
+            };
             let mut api = api::Api::resume().await?;
             let group_id = resolve_group(&mut api, &group).await?;
             voice::join(
@@ -141,6 +150,8 @@ async fn main() -> Result<()> {
                     group_id,
                     listen_only,
                     ptt_key: ptt,
+                    title: group,
+                    overlay,
                 },
             )
             .await?;

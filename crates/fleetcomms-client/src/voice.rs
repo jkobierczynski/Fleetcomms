@@ -5,7 +5,7 @@ use crate::ptt::{self, Input, Mode};
 use anyhow::{Context, Result};
 use fleetcomms_proto::VoiceAccess;
 use livekit::prelude::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use tokio::sync::mpsc;
 
 /// Print a line that also works while the terminal is in raw mode.
@@ -22,6 +22,45 @@ pub struct JoinOptions {
     /// A terminal PTT key. When unset, the bindings from `fleetcomms bind`
     /// are used, falling back to Space in the terminal.
     pub ptt_key: Option<String>,
+    /// Shown as the overlay's title, e.g. "Op Night/Wing Alpha".
+    pub title: String,
+    /// In-game overlay settings; `None` turns it off.
+    pub overlay: Option<fleetcomms_overlay::Options>,
+}
+
+/// Who is in the room and who is talking, for the overlay.
+struct Live {
+    me: String,
+    transmitting: bool,
+    /// identity -> display name of the others.
+    roster: BTreeMap<String, String>,
+    /// identities of the others currently speaking.
+    speaking: HashSet<String>,
+}
+
+impl Live {
+    fn view(&self, title: &str) -> fleetcomms_overlay::View {
+        let mut rows = vec![fleetcomms_overlay::Row {
+            name: self.me.clone(),
+            speaking: self.transmitting,
+            is_me: true,
+        }];
+        let mut others: Vec<(&String, &String)> = self.roster.iter().collect();
+        others.sort_by_key(|(_, name)| name.to_lowercase());
+        rows.extend(
+            others
+                .into_iter()
+                .map(|(id, name)| fleetcomms_overlay::Row {
+                    name: name.clone(),
+                    speaking: self.speaking.contains(id),
+                    is_me: false,
+                }),
+        );
+        fleetcomms_overlay::View {
+            title: title.to_string(),
+            rows,
+        }
+    }
 }
 
 pub async fn join(api: &mut Api, opts: JoinOptions) -> Result<()> {
@@ -72,12 +111,34 @@ pub async fn join(api: &mut Api, opts: JoinOptions) -> Result<()> {
         None
     };
 
-    let mut roster: BTreeMap<String, String> = room
-        .remote_participants()
-        .values()
-        .map(|p| (p.identity().to_string(), p.name().to_string()))
-        .collect();
-    print_roster(&roster);
+    let mut live = Live {
+        me: me.display_name.clone(),
+        transmitting: false,
+        roster: room
+            .remote_participants()
+            .values()
+            .map(|p| (p.identity().to_string(), p.name().to_string()))
+            .collect(),
+        speaking: HashSet::new(),
+    };
+    print_roster(&live.roster);
+
+    let overlay = match opts.overlay {
+        Some(o) if cfg!(windows) => match fleetcomms_overlay::Overlay::start(o) {
+            Ok(ov) => Some(ov),
+            Err(e) => {
+                say!("Overlay unavailable: {e}");
+                None
+            }
+        },
+        _ => None,
+    };
+    let refresh = |live: &Live| {
+        if let Some(ov) = &overlay {
+            ov.show(live.view(&opts.title));
+        }
+    };
+    refresh(&live);
 
     let (tx, mut inputs) = mpsc::unbounded_channel();
     let listener = if mic.is_some() && !global.is_empty() {
@@ -112,24 +173,45 @@ pub async fn join(api: &mut Api, opts: JoinOptions) -> Result<()> {
     loop {
         tokio::select! {
             input = inputs.recv() => match input {
-                Some(Input::TalkStart) => if let Some(m) = &mic { m.unmute(); say!("[TX] transmitting"); },
-                Some(Input::TalkStop) => if let Some(m) = &mic { m.mute(); say!("[--] stopped"); },
+                Some(Input::TalkStart) => if let Some(m) = &mic {
+                    m.unmute();
+                    say!("[TX] transmitting");
+                    live.transmitting = true;
+                    refresh(&live);
+                },
+                Some(Input::TalkStop) => if let Some(m) = &mic {
+                    m.mute();
+                    say!("[--] stopped");
+                    live.transmitting = false;
+                    refresh(&live);
+                },
                 Some(Input::Quit) | None => break,
             },
             ev = events.recv() => match ev {
                 Some(RoomEvent::ParticipantConnected(p)) => {
                     say!("+ {} joined", p.name());
-                    roster.insert(p.identity().to_string(), p.name().to_string());
+                    live.roster.insert(p.identity().to_string(), p.name().to_string());
+                    refresh(&live);
                 }
                 Some(RoomEvent::ParticipantDisconnected(p)) => {
                     say!("- {} left", p.name());
-                    roster.remove(&p.identity().to_string());
+                    let id = p.identity().to_string();
+                    live.roster.remove(&id);
+                    live.speaking.remove(&id);
+                    refresh(&live);
                 }
                 Some(RoomEvent::ActiveSpeakersChanged { speakers }) => {
                     let names: Vec<String> = speakers.iter().map(|p| p.name().to_string()).collect();
                     if !names.is_empty() {
                         say!("speaking: {}", names.join(", "));
                     }
+                    // Our own row follows push-to-talk, which reacts faster.
+                    live.speaking = speakers
+                        .iter()
+                        .map(|p| p.identity().to_string())
+                        .filter(|id| live.roster.contains_key(id))
+                        .collect();
+                    refresh(&live);
                 }
                 Some(RoomEvent::Reconnecting) => say!("connection lost, reconnecting..."),
                 Some(RoomEvent::Reconnected) => say!("reconnected"),
@@ -146,6 +228,7 @@ pub async fn join(api: &mut Api, opts: JoinOptions) -> Result<()> {
     // Stop the input threads and restore the terminal before anything else prints.
     drop(listener);
     drop(reader);
+    drop(overlay);
     let _ = room.close().await;
     drop(audio);
     say!("Left the room.");
