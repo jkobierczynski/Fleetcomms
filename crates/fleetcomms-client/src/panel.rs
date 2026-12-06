@@ -640,7 +640,7 @@ impl Panel {
             );
             ui.separator();
             if s.users.is_empty() {
-                ui.weak("Only Fleet command and Org admins see the account list.");
+                ui.weak("No accounts to show.");
             }
             let filter = self.filter.to_lowercase();
             egui::ScrollArea::vertical()

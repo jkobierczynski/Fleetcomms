@@ -3,10 +3,14 @@
 //! when Fleet command moves, mutes or kicks you.
 
 use crate::api::Api;
+use crate::chat::Names;
 use crate::events::{self, Update};
 use crate::ptt::{self, Input, Mode};
 use anyhow::{Context, Result, bail};
-use fleetcomms_proto::{Net, NetGrant, ServerEvent, VoiceAccess, VoicePlan, VoicePlanRequest};
+use fleetcomms_proto::{
+    ChatKind, ChatMessage, ChatRoom, Net, NetGrant, ServerEvent, VoiceAccess, VoicePlan,
+    VoicePlanRequest,
+};
 use livekit::prelude::*;
 use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
@@ -78,6 +82,40 @@ struct Session {
     room_tx: mpsc::UnboundedSender<(u64, RoomEvent)>,
     /// Nets whose push-to-talk is held.
     held: HashSet<Net>,
+    /// Recent chat lines for the overlay, with when they arrived.
+    chat: Vec<(tokio::time::Instant, fleetcomms_overlay::ChatLine)>,
+}
+
+/// How long a chat line stays in the overlay.
+const CHAT_FADE: Duration = Duration::from_secs(10);
+
+/// Whether a chat room belongs on screen while in this channel: the
+/// channel's own chats, direct messages, ad-hoc groups and org-wide ones.
+fn chat_relevant(room: &ChatRoom, channel_id: &str) -> bool {
+    match room.channel_id.as_deref() {
+        Some(ch) => ch == channel_id,
+        None => true,
+    }
+}
+
+/// A short tag for the overlay.
+fn chat_tag(room: &ChatRoom) -> String {
+    match room.kind {
+        ChatKind::Announcements => "ANN".into(),
+        ChatKind::Org => "ORG".into(),
+        ChatKind::Channel => "OP".into(),
+        ChatKind::Command => "CMD".into(),
+        ChatKind::Group => room
+            .name
+            .rsplit(" / ")
+            .next()
+            .unwrap_or("GRP")
+            .chars()
+            .take(10)
+            .collect(),
+        ChatKind::Adhoc => room.name.chars().take(10).collect(),
+        ChatKind::Direct => "DM".into(),
+    }
 }
 
 impl Session {
@@ -273,7 +311,11 @@ impl Session {
                 }
             }
         }
-        fleetcomms_overlay::View { title, rows }
+        fleetcomms_overlay::View {
+            title,
+            rows,
+            chat: self.chat.iter().map(|(_, l)| l.clone()).collect(),
+        }
     }
 
     async fn close(&mut self) {
@@ -304,6 +346,42 @@ async fn fetch_plan(api: &mut Api, req: &mut VoicePlanRequest) -> Result<VoicePl
         }
         Err(e) => Err(e),
     }
+}
+
+/// Print a chat message and put it in the overlay, if it belongs to this channel.
+async fn show_chat(
+    api: &mut Api,
+    names: &mut Option<Names>,
+    session: &mut Session,
+    channel_id: &str,
+    message: ChatMessage,
+) {
+    if names
+        .as_ref()
+        .is_none_or(|n| n.get(&message.room_id).is_none())
+    {
+        *names = Names::load(api).await.ok();
+    }
+    let Some(room) = names.as_ref().and_then(|n| n.get(&message.room_id)) else {
+        return;
+    };
+    if !chat_relevant(room, channel_id) {
+        return;
+    }
+    say!("{}", crate::chat::line(&crate::chat::tag(room), &message));
+    session.chat.push((
+        tokio::time::Instant::now(),
+        fleetcomms_overlay::ChatLine {
+            tag: chat_tag(room),
+            from: message.author_name,
+            text: message.body,
+        },
+    ));
+    let extra = session
+        .chat
+        .len()
+        .saturating_sub(fleetcomms_overlay::MAX_CHAT_LINES);
+    session.chat.drain(..extra);
 }
 
 pub async fn join(api: &mut Api, opts: JoinOptions) -> Result<()> {
@@ -349,7 +427,10 @@ pub async fn join(api: &mut Api, opts: JoinOptions) -> Result<()> {
         serial: 0,
         room_tx,
         held: HashSet::new(),
+        chat: Vec::new(),
     };
+    // Chat room names, to label incoming messages. Chat is optional here.
+    let mut chat_names = Names::load(api).await.ok();
     say!(
         "Connecting to {} as {} ({}).",
         opts.channel_name,
@@ -433,12 +514,15 @@ pub async fn join(api: &mut Api, opts: JoinOptions) -> Result<()> {
     say!("Press {leave} in this window to leave.");
 
     let mut replan_soon = false;
+    let mut fade = tokio::time::interval(Duration::from_secs(1));
     loop {
         if replan_soon {
             replan_soon = false;
             match fetch_plan(api, &mut req).await {
                 Ok(p) => {
                     session.apply(p).await;
+                    // A move changes which group chat is ours.
+                    chat_names = Names::load(api).await.ok();
                     refresh(&session);
                 }
                 Err(e) if session.rooms.is_empty() => {
@@ -523,12 +607,26 @@ pub async fn join(api: &mut Api, opts: JoinOptions) -> Result<()> {
                         say!("You were unmuted in {}.", opts.channel_name);
                     }
                 }
+                Some(Update::Event(ServerEvent::Chat { message })) => {
+                    show_chat(api, &mut chat_names, &mut session, &opts.channel_id, message).await;
+                    refresh(&session);
+                }
+                Some(Update::Event(ServerEvent::ChatRoomsChanged)) => {
+                    chat_names = Names::load(api).await.ok();
+                }
                 Some(Update::Event(_)) => {}
                 Some(Update::Closed) | None => {
                     events_task = None;
                     // Something may have changed while the socket was down.
                     replan_soon = true;
                     retry_events = Some(tokio::time::Instant::now() + events_delay);
+                }
+            },
+            _ = fade.tick(), if !session.chat.is_empty() => {
+                let before = session.chat.len();
+                session.chat.retain(|(at, _)| at.elapsed() < CHAT_FADE);
+                if session.chat.len() != before {
+                    refresh(&session);
                 }
             },
             _ = async {

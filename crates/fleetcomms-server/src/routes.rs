@@ -542,10 +542,9 @@ async fn list_users(
     State(s): State<AppState>,
     AuthUser(c): AuthUser,
 ) -> ApiResult<Json<Vec<UserSummary>>> {
-    if !c.role.can_manage_groups() {
-        return Err(ApiError::Forbidden(
-            "only Fleet command and Org admins list accounts".into(),
-        ));
+    // Members look people up for direct chats and ad-hoc groups; guests do not.
+    if c.role == AppRole::Guest {
+        return Err(ApiError::Forbidden("guests cannot list accounts".into()));
     }
     Ok(Json(db::list_users(&s.db).await?))
 }

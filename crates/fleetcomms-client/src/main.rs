@@ -4,6 +4,7 @@
 
 mod admin;
 mod api;
+mod chat;
 mod config;
 mod events;
 mod login;
@@ -132,11 +133,16 @@ enum Cmd {
         #[arg(long)]
         command_net: Option<String>,
     },
+    /// Chat: list rooms, read, send, follow, direct messages, ad-hoc groups.
+    Chat {
+        #[command(subcommand)]
+        cmd: Option<chat::ChatCmd>,
+    },
     /// Open the admin panel for a channel: drag people between groups.
     Panel { channel: String },
     /// Show a channel's groups and who is in them.
     Roster { channel: String },
-    /// List accounts (Fleet command and Org admins).
+    /// List accounts (not for guests).
     Users,
     /// Put someone in a group, or move them (people who run the channel).
     Assign {
@@ -376,6 +382,11 @@ async fn main() -> Result<()> {
                 }
             }
         }
+        Cmd::Chat { cmd } => {
+            let mut api = api::Api::resume().await?;
+            let cmd = cmd.unwrap_or(chat::ChatCmd::Rooms { archived: false });
+            chat::run(&mut api, cmd).await?
+        }
         Cmd::Panel { channel } => {
             let mut api = api::Api::resume().await?;
             let ch = admin::find_channel(&mut api, &channel).await?;
@@ -500,6 +511,11 @@ async fn preview(opts: fleetcomms_overlay::Options) -> Result<()> {
         is_me,
     };
     ov.show(fleetcomms_overlay::View {
+        chat: vec![fleetcomms_overlay::ChatLine {
+            tag: "GRP".into(),
+            from: "Lead".into(),
+            text: "Form up on me, heading to Yela".into(),
+        }],
         title: "Preview/Wing Alpha".into(),
         rows: vec![
             row("You", false, true),

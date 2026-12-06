@@ -83,9 +83,19 @@ Part 2:
 
 ### Step 6: Chat groups
 
-- Chat service over WebSocket; chat groups created with voice groups; announcements, org, channel, command, ad-hoc and DMs.
-- Overlay interactive-mode hotkey for typing; canned HOTAS messages; optional text-to-speech.
-- Pins, slow mode, retention, archive.
+Part 1 (server, command line, overlay lines):
+
+- [x] Chat rooms from the design's table: announcements, org, channel, command, group (created and removed with the voice group), ad-hoc and direct. Access in `fleetcomms_proto::chat_access`; guests only get their op's channel chat.
+- [x] Messages over the existing `/events` WebSocket to everyone who can read the room; history with paging; people who join a group or ad-hoc chat later see its history from then on.
+- [x] Admin tools: pin, delete, slow mode, mute in a chat, retention (hourly clean-up), archive; ad-hoc members add people, creators and Org admins remove them. Audited.
+- [x] `fleetcomms chat` (rooms, read, send, dm, new, add, remove, leave, tail and the admin commands). While in voice, the channel's chats and direct messages print in the terminal and show under the overlay roster for 10 seconds.
+- [ ] Messages are stored in plain text until step 7 brings MLS.
+
+Part 2:
+
+- [ ] Overlay interactive-mode hotkey for typing (Shift+Enter: remove `WS_EX_TRANSPARENT`, focus, text box; Enter sends, Esc cancels).
+- [ ] Canned HOTAS messages and optional text-to-speech for incoming chat.
+- [ ] Chat in the admin panel.
 
 ### Step 7: Encryption, signing, updates
 
