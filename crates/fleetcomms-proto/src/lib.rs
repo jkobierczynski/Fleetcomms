@@ -3,6 +3,9 @@
 //! Everything that crosses the wire between client and org server lives here,
 //! so both sides agree on JSON shapes and on what each app role may do.
 
+pub mod chat;
+pub use chat::*;
+
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -211,7 +214,7 @@ pub struct Group {
     pub monitor_allowed: bool,
 }
 
-fn yes() -> bool {
+pub(crate) fn yes() -> bool {
     true
 }
 
@@ -387,6 +390,12 @@ pub enum ServerEvent {
     Kicked { channel_id: String },
     /// Fleet command muted or unmuted you in this channel.
     Muted { channel_id: String, muted: bool },
+    /// A new chat message in a room you can read.
+    Chat { message: ChatMessage },
+    /// A message was deleted or (un)pinned: fetch the room again if it is open.
+    ChatChanged { room_id: String },
+    /// Rooms appeared, were archived or your access changed: list them again.
+    ChatRoomsChanged,
 }
 
 /// Who someone is in a channel, for working out their nets.

@@ -5,6 +5,7 @@
 
 pub mod auth;
 pub mod bot;
+pub mod chat;
 pub mod config;
 pub mod db;
 pub mod discord;
@@ -20,6 +21,15 @@ use std::sync::{Arc, Mutex};
 /// events, refreshes, logins) never interleave.
 type UserLocks = Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>;
 
+/// Who an event is for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Audience {
+    All,
+    User(String),
+    /// Everyone who can read this chat room (checked per connection).
+    Room(String),
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub cfg: Arc<config::Config>,
@@ -27,8 +37,8 @@ pub struct AppState {
     pub discord: discord::Discord,
     pub voice: voice::Voice,
     pub tokens: auth::TokenKeys,
-    /// Pushed to connected clients over `GET /events`: (only for this user, event).
-    pub events: tokio::sync::broadcast::Sender<(Option<String>, fleetcomms_proto::ServerEvent)>,
+    /// Pushed to connected clients over `GET /events`.
+    pub events: tokio::sync::broadcast::Sender<(Audience, fleetcomms_proto::ServerEvent)>,
     locks: UserLocks,
 }
 
@@ -51,8 +61,16 @@ impl AppState {
 
     /// Tell connected clients (one user, or everyone) about a change.
     pub fn notify(&self, to: Option<&str>, event: fleetcomms_proto::ServerEvent) {
+        let audience = match to {
+            Some(u) => Audience::User(u.to_string()),
+            None => Audience::All,
+        };
+        self.send(audience, event);
+    }
+
+    pub fn send(&self, audience: Audience, event: fleetcomms_proto::ServerEvent) {
         // No receivers just means nobody is connected.
-        let _ = self.events.send((to.map(str::to_string), event));
+        let _ = self.events.send((audience, event));
     }
 
     /// Everyone with this channel open should ask for a new plan.

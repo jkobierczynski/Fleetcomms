@@ -852,11 +852,12 @@ pub struct Assignment {
     pub group_id: String,
     pub is_lead: bool,
     pub assigned_by: String,
+    pub assigned_at: i64,
 }
 
 pub async fn assignment(db: &Db, channel_id: &str, user_id: &str) -> Result<Option<Assignment>> {
     let row = sqlx::query(
-        "SELECT group_id, is_lead, assigned_by FROM assignments WHERE channel_id = ? AND user_id = ?",
+        "SELECT group_id, is_lead, assigned_by, assigned_at FROM assignments WHERE channel_id = ? AND user_id = ?",
     )
     .bind(channel_id)
     .bind(user_id)
@@ -867,6 +868,7 @@ pub async fn assignment(db: &Db, channel_id: &str, user_id: &str) -> Result<Opti
             group_id: r.try_get("group_id")?,
             is_lead: r.try_get::<i64, _>("is_lead")? != 0,
             assigned_by: r.try_get("assigned_by")?,
+            assigned_at: r.try_get("assigned_at")?,
         }),
         None => None,
     })
