@@ -1,11 +1,14 @@
-//! Push-to-talk input for the command-line stage.
+//! Push-to-talk input.
 //!
-//! This reads the terminal, so it only works while the terminal has focus.
-//! Build step 3 replaces it with Raw Input (`RIDEV_INPUTSINK`) and HID so PTT
-//! works while Star Citizen has focus, including VIRPIL buttons beyond 32.
+//! Two sources:
+//! - [`spawn_global`]: the bindings saved with `fleetcomms bind`, read through
+//!   Windows Raw Input and HID, so they work while Star Citizen has focus.
+//! - [`spawn`]: the terminal. It always handles leaving (q, Esc, Ctrl+C) and,
+//!   when no global bindings are used, a terminal PTT key that only works
+//!   while the terminal has focus.
 //!
-//! Windows consoles report key releases, so PTT is hold-to-talk there. Other
-//! terminals usually only report presses; then the key toggles transmit.
+//! Windows consoles report key releases, so terminal PTT is hold-to-talk
+//! there. Other terminals usually only report presses; then the key toggles.
 
 use anyhow::{Result, bail};
 use crossterm::event::{
@@ -93,9 +96,10 @@ fn normalize(code: KeyCode) -> KeyCode {
     }
 }
 
-/// Read the terminal on a background thread and send PTT events.
-pub fn spawn(key: KeyCode, tx: mpsc::UnboundedSender<Input>) -> Result<Reader> {
-    let key = normalize(key);
+/// Read the terminal on a background thread and send PTT events for `key`
+/// (if any) and a quit event for q, Esc or Ctrl+C.
+pub fn spawn(key: Option<KeyCode>, tx: mpsc::UnboundedSender<Input>) -> Result<Reader> {
+    let key = key.map(normalize);
     terminal::enable_raw_mode()?;
     let enhanced = !cfg!(windows)
         && terminal::supports_keyboard_enhancement().unwrap_or(false)
@@ -127,12 +131,13 @@ pub fn spawn(key: KeyCode, tx: mpsc::UnboundedSender<Input>) -> Result<Reader> {
             };
             let code = normalize(k.code);
             let ctrl_c = code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL);
-            let quit = ctrl_c || (code != key && matches!(code, KeyCode::Char('q') | KeyCode::Esc));
+            let quit =
+                ctrl_c || (Some(code) != key && matches!(code, KeyCode::Char('q') | KeyCode::Esc));
             if quit && k.kind == KeyEventKind::Press {
                 let _ = tx.send(Input::Quit);
                 break;
             }
-            if code != key {
+            if Some(code) != key {
                 continue; // Unbound keys are dropped here and never stored.
             }
             let next = match (mode, k.kind) {
@@ -159,9 +164,27 @@ pub fn spawn(key: KeyCode, tx: mpsc::UnboundedSender<Input>) -> Result<Reader> {
     })
 }
 
-/// The key that leaves the room, given the PTT binding.
-pub fn leave_key(ptt: KeyCode) -> &'static str {
-    if normalize(ptt) == KeyCode::Char('q') {
+/// Background push-to-talk from the saved bindings: talking while any of them
+/// is held, whichever window has focus.
+pub fn spawn_global(
+    bindings: Vec<fleetcomms_input::Binding>,
+    tx: mpsc::UnboundedSender<Input>,
+) -> Result<fleetcomms_input::Listener> {
+    let mut state = fleetcomms_input::AnyHeld::new(bindings.len());
+    fleetcomms_input::listen(bindings, move |edge| {
+        if let Some(talking) = state.apply(edge) {
+            let _ = tx.send(if talking {
+                Input::TalkStart
+            } else {
+                Input::TalkStop
+            });
+        }
+    })
+}
+
+/// The key that leaves the room, given the terminal PTT key.
+pub fn leave_key(ptt: Option<KeyCode>) -> &'static str {
+    if ptt.map(normalize) == Some(KeyCode::Char('q')) {
         "Esc"
     } else {
         "q"
@@ -179,7 +202,8 @@ mod tests {
         assert_eq!(parse_key("v").unwrap(), KeyCode::Char('v'));
         assert!(parse_key("hyperspace").is_err());
         assert_eq!(normalize(KeyCode::Char('V')), KeyCode::Char('v'));
-        assert_eq!(leave_key(KeyCode::Char('q')), "Esc");
-        assert_eq!(leave_key(KeyCode::Char(' ')), "q");
+        assert_eq!(leave_key(Some(KeyCode::Char('q'))), "Esc");
+        assert_eq!(leave_key(Some(KeyCode::Char(' '))), "q");
+        assert_eq!(leave_key(None), "q");
     }
 }
