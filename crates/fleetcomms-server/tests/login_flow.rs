@@ -949,3 +949,331 @@ async fn groups_leads_commanders_kicks_mutes_and_templates() {
         assert!(actions.contains(&a), "missing {a} in {actions:?}");
     }
 }
+
+fn room<'a>(rooms: &'a [ChatRoom], name: &str) -> &'a ChatRoom {
+    rooms
+        .iter()
+        .find(|r| r.name == name)
+        .unwrap_or_else(|| panic!("no room {name} in {rooms:?}"))
+}
+
+fn names(rooms: &[ChatRoom]) -> Vec<&str> {
+    rooms.iter().map(|r| r.name.as_str()).collect()
+}
+
+#[tokio::test]
+async fn chat_rooms_follow_voice_and_admin_tools_work() {
+    let roles: Roles = Arc::new(Mutex::new(Some(vec!["1"])));
+    let api = setup(roles).await;
+    let admin = discord_login(&api, &SigningKey::from_bytes(&[9u8; 32]))
+        .await
+        .access_token;
+    let admin = admin.as_str();
+    let fc = invited(&api, admin, "fleet_command", "Fay", 21).await;
+    let ann = invited(&api, admin, "member", "Ann", 22).await;
+    let ben = invited(&api, admin, "member", "Ben", 23).await;
+    let cara = invited(&api, admin, "member", "Cara", 24).await;
+    let guest = invited(&api, admin, "guest", "Gil", 25).await;
+    let (fc_t, ann_t, ben_t, cara_t, guest_t) = (
+        fc.access_token.as_str(),
+        ann.access_token.as_str(),
+        ben.access_token.as_str(),
+        cara.access_token.as_str(),
+        guest.access_token.as_str(),
+    );
+
+    let ch: Channel = api
+        .json(
+            "POST",
+            "/channels",
+            Some(admin),
+            Some(json!({"name": "Op"})),
+        )
+        .await;
+    let mut groups = Vec::new();
+    for (name, kind) in [
+        ("Command net", "command"),
+        ("Escort", "squad"),
+        ("Mining", "squad"),
+    ] {
+        let g: Group = api
+            .json(
+                "POST",
+                &format!("/channels/{}/groups", ch.id),
+                Some(admin),
+                Some(json!({"name": name, "kind": kind})),
+            )
+            .await;
+        groups.push(g);
+    }
+    let (escort, mining) = (&groups[1], &groups[2]);
+    for (user, group) in [(&ann, escort), (&cara, escort), (&ben, mining)] {
+        let (status, _, _) = api
+            .call(
+                "POST",
+                &format!("/channels/{}/assign", ch.id),
+                Some(admin),
+                Some(json!({"user_id": user.user.id, "group_id": group.id})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let (status, _, _) = api
+        .call(
+            "POST",
+            &format!("/channels/{}/leads", ch.id),
+            Some(admin),
+            Some(json!({"user_id": ann.user.id})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let _: VoicePlan = api
+        .json(
+            "POST",
+            "/voice/plan",
+            Some(guest_t),
+            Some(json!({"channel_id": ch.id, "join_group": escort.id})),
+        )
+        .await;
+
+    // Who sees which rooms.
+    let ann_rooms: Vec<ChatRoom> = api.json("GET", "/chat/rooms", Some(ann_t), None).await;
+    assert_eq!(
+        names(&ann_rooms),
+        vec![
+            "Announcements",
+            "Org chat",
+            "Op",
+            "Op command",
+            "Op / Escort"
+        ]
+    );
+    assert!(
+        room(&ann_rooms, "Op / Escort").access.admin,
+        "the lead runs the group chat"
+    );
+    assert!(!room(&ann_rooms, "Announcements").access.post);
+    let guest_rooms: Vec<ChatRoom> = api.json("GET", "/chat/rooms", Some(guest_t), None).await;
+    assert_eq!(names(&guest_rooms), vec!["Op"]);
+    let admin_rooms: Vec<ChatRoom> = api.json("GET", "/chat/rooms", Some(admin), None).await;
+    assert!(names(&admin_rooms).contains(&"Op / Mining"));
+
+    // Posting, and reading only what you may.
+    let ben_rooms: Vec<ChatRoom> = api.json("GET", "/chat/rooms", Some(ben_t), None).await;
+    let mining_chat = room(&ben_rooms, "Op / Mining").id.clone();
+    let m: ChatMessage = api
+        .json(
+            "POST",
+            &format!("/chat/rooms/{mining_chat}/messages"),
+            Some(ben_t),
+            Some(json!({"body": "  rocks found  "})),
+        )
+        .await;
+    assert_eq!(
+        (m.body.as_str(), m.author_name.as_str()),
+        ("rocks found", "Ben")
+    );
+    let (status, _, _) = api
+        .call(
+            "GET",
+            &format!("/chat/rooms/{mining_chat}/messages"),
+            Some(ann_t),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = api
+        .call(
+            "POST",
+            "/chat/rooms/announcements/messages",
+            Some(ann_t),
+            Some(json!({"body": "hi all"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let _: ChatMessage = api
+        .json(
+            "POST",
+            "/chat/rooms/announcements/messages",
+            Some(fc_t),
+            Some(json!({"body": "Op at 20:00"})),
+        )
+        .await;
+    let (status, _, _) = api
+        .call(
+            "POST",
+            "/chat/rooms/org/messages",
+            Some(guest_t),
+            Some(json!({"body": "x"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // The lead sets slow mode and mutes; pins a message.
+    let escort_chat = room(&ann_rooms, "Op / Escort").id.clone();
+    let _: ChatRoom = api
+        .json(
+            "PATCH",
+            &format!("/chat/rooms/{escort_chat}"),
+            Some(ann_t),
+            Some(json!({"slow_mode_secs": 60})),
+        )
+        .await;
+    let first: ChatMessage = api
+        .json(
+            "POST",
+            &format!("/chat/rooms/{escort_chat}/messages"),
+            Some(cara_t),
+            Some(json!({"body": "one"})),
+        )
+        .await;
+    let (status, _, _) = api
+        .call(
+            "POST",
+            &format!("/chat/rooms/{escort_chat}/messages"),
+            Some(cara_t),
+            Some(json!({"body": "two"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "slow mode");
+    let (status, _, _) = api
+        .call(
+            "PATCH",
+            &format!("/chat/rooms/{escort_chat}"),
+            Some(cara_t),
+            Some(json!({"slow_mode_secs": 0})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = api
+        .call(
+            "POST",
+            &format!("/chat/rooms/{escort_chat}/mute"),
+            Some(ann_t),
+            Some(json!({"user_id": cara.user.id, "minutes": 10})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let _: ChatRoom = api
+        .json(
+            "PATCH",
+            &format!("/chat/rooms/{escort_chat}"),
+            Some(ann_t),
+            Some(json!({"slow_mode_secs": 0})),
+        )
+        .await;
+    let (status, body, _) = api
+        .call(
+            "POST",
+            &format!("/chat/rooms/{escort_chat}/messages"),
+            Some(cara_t),
+            Some(json!({"body": "three"})),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    let (status, _, _) = api
+        .call(
+            "POST",
+            &format!("/chat/messages/{}/pin", first.id),
+            Some(ann_t),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let pinned: Vec<ChatMessage> = api
+        .json(
+            "GET",
+            &format!("/chat/rooms/{escort_chat}/messages?pinned=true"),
+            Some(cara_t),
+            None,
+        )
+        .await;
+    assert_eq!(pinned.len(), 1);
+    assert!(pinned[0].pinned);
+
+    // Ad-hoc groups and direct chats.
+    let wing: String = api
+        .json(
+            "POST",
+            "/chat/adhoc",
+            Some(ben_t),
+            Some(json!({"name": "Wingmen", "members": [cara.user.id]})),
+        )
+        .await;
+    let cara_rooms: Vec<ChatRoom> = api.json("GET", "/chat/rooms", Some(cara_t), None).await;
+    assert!(names(&cara_rooms).contains(&"Wingmen"));
+    let ann_rooms: Vec<ChatRoom> = api.json("GET", "/chat/rooms", Some(ann_t), None).await;
+    assert!(!names(&ann_rooms).contains(&"Wingmen"));
+    let (status, _, _) = api
+        .call(
+            "POST",
+            &format!("/chat/rooms/{wing}/members"),
+            Some(cara_t),
+            Some(json!({"user_id": guest.user.id})),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "guests cannot join ad-hoc groups"
+    );
+    let (status, _, _) = api
+        .call(
+            "POST",
+            &format!("/chat/rooms/{wing}/members"),
+            Some(cara_t),
+            Some(json!({"user_id": ben.user.id, "on": false})),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "only the creator removes others"
+    );
+    let dm: String = api
+        .json(
+            "POST",
+            "/chat/direct",
+            Some(ann_t),
+            Some(json!({"user_id": ben.user.id})),
+        )
+        .await;
+    let again: String = api
+        .json(
+            "POST",
+            "/chat/direct",
+            Some(ben_t),
+            Some(json!({"user_id": ann.user.id})),
+        )
+        .await;
+    assert_eq!(dm, again, "one direct chat per pair");
+    let ben_rooms: Vec<ChatRoom> = api.json("GET", "/chat/rooms", Some(ben_t), None).await;
+    assert_eq!(room(&ben_rooms, "Ann").kind, ChatKind::Direct);
+    let (status, _, _) = api
+        .call(
+            "GET",
+            &format!("/chat/rooms/{dm}/messages"),
+            Some(admin),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "direct chats are private");
+
+    // A dissolved group takes its chat with it.
+    let (status, _, _) = api
+        .call(
+            "DELETE",
+            &format!("/groups/{}", mining.id),
+            Some(admin),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let admin_rooms: Vec<ChatRoom> = api.json("GET", "/chat/rooms", Some(admin), None).await;
+    assert!(!names(&admin_rooms).contains(&"Op / Mining"));
+}

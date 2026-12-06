@@ -241,6 +241,84 @@ impl Api {
         self.authed_empty(|h| h.delete(&url)).await
     }
 
+    pub async fn chat_rooms(&mut self) -> Result<Vec<ChatRoom>> {
+        let url = self.url("/chat/rooms");
+        self.authed(|h| h.get(&url)).await
+    }
+
+    pub async fn chat_history(
+        &mut self,
+        room: &str,
+        limit: u32,
+        pinned: bool,
+    ) -> Result<Vec<ChatMessage>> {
+        let url = self.url(&format!(
+            "/chat/rooms/{room}/messages?limit={limit}&pinned={pinned}"
+        ));
+        self.authed(|h| h.get(&url)).await
+    }
+
+    pub async fn chat_post(&mut self, room: &str, body: &str) -> Result<ChatMessage> {
+        let url = self.url(&format!("/chat/rooms/{room}/messages"));
+        let req = PostMessageRequest { body: body.into() };
+        self.authed(|h| h.post(&url).json(&req)).await
+    }
+
+    pub async fn chat_delete(&mut self, message: i64) -> Result<()> {
+        let url = self.url(&format!("/chat/messages/{message}"));
+        self.authed_empty(|h| h.delete(&url)).await
+    }
+
+    pub async fn chat_pin(&mut self, message: i64, on: bool) -> Result<()> {
+        let url = self.url(&format!("/chat/messages/{message}/pin"));
+        let req = PinRequest { on };
+        self.authed_empty(|h| h.post(&url).json(&req)).await
+    }
+
+    pub async fn chat_update(
+        &mut self,
+        room: &str,
+        req: &UpdateChatRoomRequest,
+    ) -> Result<ChatRoom> {
+        let url = self.url(&format!("/chat/rooms/{room}"));
+        self.authed(|h| h.patch(&url).json(req)).await
+    }
+
+    pub async fn chat_mute(&mut self, room: &str, user_id: &str, minutes: u32) -> Result<()> {
+        let url = self.url(&format!("/chat/rooms/{room}/mute"));
+        let req = ChatMuteRequest {
+            user_id: user_id.into(),
+            minutes,
+        };
+        self.authed_empty(|h| h.post(&url).json(&req)).await
+    }
+
+    pub async fn chat_member(&mut self, room: &str, user_id: &str, on: bool) -> Result<()> {
+        let url = self.url(&format!("/chat/rooms/{room}/members"));
+        let req = ChatMemberRequest {
+            user_id: user_id.into(),
+            on,
+        };
+        self.authed_empty(|h| h.post(&url).json(&req)).await
+    }
+
+    pub async fn chat_adhoc(&mut self, name: &str, members: Vec<String>) -> Result<String> {
+        let url = self.url("/chat/adhoc");
+        let req = CreateAdhocRequest {
+            name: name.into(),
+            members,
+        };
+        self.authed(|h| h.post(&url).json(&req)).await
+    }
+
+    pub async fn chat_direct(&mut self, user_id: &str) -> Result<String> {
+        let url = self.url("/chat/direct");
+        let req = DirectRequest {
+            user_id: user_id.into(),
+        };
+        self.authed(|h| h.post(&url).json(&req)).await
+    }
+
     pub async fn templates(&mut self) -> Result<Vec<Template>> {
         let url = self.url("/templates");
         self.authed(|h| h.get(&url)).await

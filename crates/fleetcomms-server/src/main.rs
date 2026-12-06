@@ -92,6 +92,21 @@ async fn main() -> Result<()> {
 }
 
 async fn serve(state: AppState) -> Result<()> {
+    // Chat retention: drop messages past each room's limit, hourly.
+    {
+        let db = state.db.clone();
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(std::time::Duration::from_secs(3600));
+            loop {
+                every.tick().await;
+                match fleetcomms_server::chat::apply_retention(&db).await {
+                    Ok(0) => {}
+                    Ok(n) => tracing::info!(deleted = n, "chat retention"),
+                    Err(e) => tracing::warn!(error = %e, "chat retention failed"),
+                }
+            }
+        });
+    }
     if state.discord.has_bot() {
         let s = state.clone();
         tokio::spawn(async move {

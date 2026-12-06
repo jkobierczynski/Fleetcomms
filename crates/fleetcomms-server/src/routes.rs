@@ -4,7 +4,7 @@ use crate::auth::{AuthUser, verify_device_proof};
 use crate::discord::Membership;
 use crate::error::ApiError;
 use crate::plan::{self, Ctx};
-use crate::{AppState, db, voice};
+use crate::{AppState, Audience, db, voice};
 use axum::extract::ws::{WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
 use axum::response::{Html, IntoResponse, Redirect, Response};
@@ -41,6 +41,7 @@ pub fn router(state: AppState) -> Router {
         .route("/invites", post(create_invite))
         .route("/admin/audit", get(audit_log))
         .route("/livekit/webhook", post(livekit_webhook))
+        .merge(crate::chat::router())
         .with_state(state)
 }
 
@@ -541,10 +542,9 @@ async fn list_users(
     State(s): State<AppState>,
     AuthUser(c): AuthUser,
 ) -> ApiResult<Json<Vec<UserSummary>>> {
-    if !c.role.can_manage_groups() {
-        return Err(ApiError::Forbidden(
-            "only Fleet command and Org admins list accounts".into(),
-        ));
+    // Members look people up for direct chats and ad-hoc groups; guests do not.
+    if c.role == AppRole::Guest {
+        return Err(ApiError::Forbidden("guests cannot list accounts".into()));
     }
     Ok(Json(db::list_users(&s.db).await?))
 }
@@ -1043,7 +1043,12 @@ async fn event_stream(s: AppState, c: crate::auth::Claims, mut socket: WebSocket
         tokio::select! {
             ev = rx.recv() => match ev {
                 Ok((to, ev)) => {
-                    if to.as_deref().is_some_and(|to| to != c.sub) {
+                    let for_me = match &to {
+                        Audience::All => true,
+                        Audience::User(u) => *u == c.sub,
+                        Audience::Room(room) => crate::chat::can_read(&s.db, &c.sub, room).await,
+                    };
+                    if !for_me {
                         continue;
                     }
                     let Ok(text) = serde_json::to_string(&ev) else { continue };

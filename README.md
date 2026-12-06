@@ -91,6 +91,23 @@ fleetcomms overlay --enabled false        # switch it off
 
 Each change is saved and shows an 8-second preview, so run it with the game open to place the overlay. The same settings can be edited in `client.toml` under `[overlay]` (`x`, `y`, `corner`, `opacity`, `hide_from_capture`, `enabled`). `fleetcomms join ... --no-overlay` skips it once.
 
+### Chat
+
+Chat follows the voice structure: org-wide announcements and org chat, a chat and a command chat per channel, and a chat per voice group (it goes when the group is dissolved). Members also start ad-hoc groups and send direct messages. Guests only get the channel chat of the op they joined. Chat works without being in voice.
+
+```sh
+fleetcomms chat                                          # the chats you can read
+fleetcomms chat read "Op Night / Wing Alpha"
+fleetcomms chat send "Op Night / Wing Alpha" Ready on pad 3
+fleetcomms chat dm Ann Meet at Port Olisar
+fleetcomms chat new Wingmen Ann Ben                     # ad-hoc group; also add, remove, leave
+fleetcomms chat tail                                     # follow everything live
+```
+
+While you are in voice, messages from that channel's chats, your direct messages, ad-hoc groups and the org chats print in the terminal and show under the overlay's roster for 10 seconds. Admins of a chat (Org admins; Fleet command for their channels; group leads for their group chat; the creator of an ad-hoc group) can `chat pin`, `chat delete`, `chat slow`, `chat mute`, `chat retention` and `chat archive`. Typing in-game from the overlay, canned HOTAS messages and text-to-speech come next.
+
+Messages are stored in plain text on the org server for now; end-to-end encryption arrives with step 7.
+
 ## Develop
 
 ```sh

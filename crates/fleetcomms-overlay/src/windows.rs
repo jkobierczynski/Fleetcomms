@@ -1,6 +1,6 @@
 //! The Windows overlay window.
 
-use crate::{Options, View, metrics, size_for, visible_rows};
+use crate::{Options, View, chat_lines, metrics, size_for, visible_rows};
 use anyhow::{Result, bail};
 use std::sync::{Arc, Mutex, mpsc};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
@@ -442,6 +442,29 @@ unsafe fn paint(
                     D2D1_DRAW_TEXT_OPTIONS_CLIP,
                     DWRITE_MEASURING_MODE_NATURAL,
                 );
+            }
+            if more > 0 {
+                top += row_h;
+            }
+            let chat = chat_lines(view);
+            if !chat.is_empty() {
+                if rows.is_empty() && more == 0 {
+                    top += row_h; // the "Nobody here yet" line
+                }
+                top += metrics::GAP * s;
+                rt.FillRectangle(&rect(pad, top - 3.0 * s, wf - pad, top - 2.0 * s), &idle);
+                let chat_h = metrics::CHAT_ROW * s;
+                for line in chat {
+                    rt.DrawText(
+                        &wide(&line),
+                        &p.title,
+                        &rect(pad + 4.0 * s, top, wf - pad, top + chat_h),
+                        &text,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                    top += chat_h;
+                }
             }
             rt.EndDraw(None, None)?;
 

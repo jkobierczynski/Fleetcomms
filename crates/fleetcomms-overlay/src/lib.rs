@@ -102,12 +102,53 @@ pub struct Row {
     pub is_me: bool,
 }
 
+/// A recent chat message under the roster.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatLine {
+    /// Short room tag, e.g. "GRP", "CMD", "ALL", "DM".
+    pub tag: String,
+    pub from: String,
+    pub text: String,
+}
+
 /// What the overlay shows.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct View {
     /// Usually "Channel/Group".
     pub title: String,
     pub rows: Vec<Row>,
+    /// The last few chat messages, newest last. The caller drops them after
+    /// a few seconds so they fade from the game.
+    pub chat: Vec<ChatLine>,
+}
+
+/// The most chat lines drawn (the newest).
+pub const MAX_CHAT_LINES: usize = 4;
+
+/// The newest chat lines that are drawn, each as one short line of text.
+pub fn chat_lines(view: &View) -> Vec<String> {
+    let skip = view.chat.len().saturating_sub(MAX_CHAT_LINES);
+    view.chat[skip..]
+        .iter()
+        .map(|l| {
+            let line = format!(
+                "{} {}: {}",
+                l.tag,
+                l.from,
+                l.text.replace(['\n', '\r'], " ")
+            );
+            shorten(&line, 44)
+        })
+        .collect()
+}
+
+fn shorten(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let cut: String = s.chars().take(max - 1).collect();
+        format!("{cut}…")
+    }
 }
 
 /// The most rows drawn; the rest are summarised as "+N more".
@@ -120,6 +161,9 @@ pub(crate) mod metrics {
     pub const HEADER: f32 = 24.0;
     pub const ROW: f32 = 24.0;
     pub const MARGIN: f32 = 16.0;
+    /// Space between the roster and the chat lines.
+    pub const GAP: f32 = 6.0;
+    pub const CHAT_ROW: f32 = 18.0;
 }
 
 /// Lines to draw: the visible rows and, if some were cut, how many.
@@ -135,7 +179,13 @@ pub fn visible_rows(view: &View) -> (&[Row], usize) {
 pub fn size_for(view: &View, scale: f32) -> (i32, i32) {
     let (rows, more) = visible_rows(view);
     let lines = rows.len().max(1) + usize::from(more > 0);
-    let h = metrics::PAD * 2.0 + metrics::HEADER + metrics::ROW * lines as f32;
+    let chat = chat_lines(view).len();
+    let chat_h = if chat > 0 {
+        metrics::GAP + metrics::CHAT_ROW * chat as f32
+    } else {
+        0.0
+    };
+    let h = metrics::PAD * 2.0 + metrics::HEADER + metrics::ROW * lines as f32 + chat_h;
     (
         (metrics::WIDTH * scale).ceil() as i32,
         (h * scale).ceil() as i32,
@@ -206,7 +256,35 @@ mod tests {
                     is_me: i == 0,
                 })
                 .collect(),
+            chat: vec![],
         }
+    }
+
+    #[test]
+    fn chat_lines_are_short_and_newest_last() {
+        let mut v = view(2);
+        let plain = size_for(&v, 1.0);
+        for i in 0..6 {
+            v.chat.push(ChatLine {
+                tag: "GRP".into(),
+                from: "Ann".into(),
+                text: format!("message {i} that goes on and on until it cannot fit"),
+            });
+        }
+        let lines = chat_lines(&v);
+        assert_eq!(lines.len(), MAX_CHAT_LINES);
+        assert!(lines[3].starts_with("GRP Ann: message 5"));
+        assert!(
+            lines
+                .iter()
+                .all(|l| l.chars().count() <= 44 && l.ends_with('…'))
+        );
+        let with_chat = size_for(&v, 1.0);
+        assert_eq!(with_chat.0, plain.0);
+        assert_eq!(
+            with_chat.1 - plain.1,
+            (metrics::GAP + metrics::CHAT_ROW * 4.0) as i32
+        );
     }
 
     #[test]
