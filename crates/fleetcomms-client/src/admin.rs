@@ -126,7 +126,12 @@ fn group_flags(g: &Group) -> String {
 }
 
 pub fn print_channel(c: &Channel) {
-    println!("{}  ({})", c.name, c.id);
+    let vox = if c.voice_activation {
+        "voice activation allowed"
+    } else {
+        "push-to-talk only"
+    };
+    println!("{}  ({}), {vox}", c.name, c.id);
     for g in &c.groups {
         println!("  - {}  ({}){}", g.name, g.id, group_flags(g));
     }
@@ -160,7 +165,8 @@ pub async fn roster(api: &mut Api, channel: &str) -> Result<()> {
         for m in members {
             let lead = if m.is_lead { "  lead" } else { "" };
             let muted = if m.muted { "  muted" } else { "" };
-            println!("      {}  ({}){lead}{muted}", m.display_name, m.role);
+            let away = if m.away { "  away" } else { "" };
+            println!("      {}  ({}){lead}{muted}{away}", m.display_name, m.role);
         }
     }
     Ok(())

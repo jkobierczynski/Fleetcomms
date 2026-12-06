@@ -15,6 +15,32 @@ pub struct Config {
     pub overlay: OverlaySettings,
     #[serde(default)]
     pub chat: ChatSettings,
+    #[serde(default)]
+    pub voice: VoiceSettings,
+}
+
+/// Voice activation: transmit on your group while you speak, where the
+/// channel allows it, instead of holding push-to-talk.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VoiceSettings {
+    #[serde(default)]
+    pub activation: bool,
+    /// Speech louder than this (dBFS, -96 silent to 0 loudest) opens the mic.
+    #[serde(default = "default_threshold")]
+    pub threshold_db: f32,
+}
+
+fn default_threshold() -> f32 {
+    -45.0
+}
+
+impl Default for VoiceSettings {
+    fn default() -> Self {
+        Self {
+            activation: false,
+            threshold_db: default_threshold(),
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -36,7 +62,17 @@ pub struct ChatSettings {
     /// Buttons that post a fixed message.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub canned: Vec<Canned>,
+    /// How long chat lines stay in the overlay, in seconds.
+    #[serde(default = "default_overlay_secs")]
+    pub overlay_secs: u32,
 }
+
+fn default_overlay_secs() -> u32 {
+    10
+}
+
+/// The overlay keeps chat lines between these many seconds.
+pub const OVERLAY_SECS: std::ops::RangeInclusive<u32> = 3..=120;
 
 pub fn default_hotkey() -> String {
     "shift+key:0x0d".into()
@@ -54,6 +90,7 @@ impl Default for ChatSettings {
             speak_rate: 0,
             speak_volume: default_volume(),
             canned: Vec::new(),
+            overlay_secs: default_overlay_secs(),
         }
     }
 }

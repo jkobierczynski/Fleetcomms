@@ -624,16 +624,23 @@ unsafe fn paint(
                     },
                     if row.speaking { &lit } else { &idle },
                 );
-                let label = if row.is_me {
-                    format!("{} (you)", row.name)
-                } else {
-                    row.name.clone()
+                let label = match (row.is_me, row.away) {
+                    (true, true) => format!("{} (you, away)", row.name),
+                    (true, false) => format!("{} (you)", row.name),
+                    (false, true) => format!("{} (away)", row.name),
+                    (false, false) => row.name.clone(),
                 };
                 rt.DrawText(
                     &wide(&label),
                     &p.name,
                     &rect(pad + 24.0 * s, top, wf - pad - 4.0 * s, top + row_h),
-                    if row.speaking { &lit } else { &text },
+                    if row.speaking {
+                        &lit
+                    } else if row.away {
+                        &dim
+                    } else {
+                        &text
+                    },
                     D2D1_DRAW_TEXT_OPTIONS_CLIP,
                     DWRITE_MEASURING_MODE_NATURAL,
                 );

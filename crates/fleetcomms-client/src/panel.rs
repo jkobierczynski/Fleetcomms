@@ -16,10 +16,11 @@ use anyhow::Result;
 use eframe::egui;
 use fleetcomms_proto::{
     AppRole, ChatKind, ChatMessage, ChatRoom, CreateTemplateRequest, GroupKind, Roster,
-    ServerEvent, Template, TemplateGroup, UpdateChatRoomRequest, UpdateGroupRequest, UserInfo,
-    UserSummary,
+    ServerEvent, Template, TemplateGroup, UpdateChannelRequest, UpdateChatRoomRequest,
+    UpdateGroupRequest, UserInfo, UserSummary,
 };
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -76,6 +77,31 @@ enum Cmd {
         room: String,
         req: UpdateChatRoomRequest,
     },
+    /// Post a picture file.
+    ChatPicture {
+        room: String,
+        path: PathBuf,
+        caption: String,
+    },
+    /// Choose a picture with the system file dialog, then post it.
+    ChatPickPicture {
+        room: String,
+        caption: String,
+    },
+    ChatClear {
+        room: String,
+        pictures_only: bool,
+    },
+    /// Fetch and decode a picture for display.
+    LoadPicture {
+        id: i64,
+    },
+    UpdateChannel {
+        req: UpdateChannelRequest,
+    },
+    SetAway {
+        away: bool,
+    },
 }
 
 impl Cmd {
@@ -87,6 +113,10 @@ impl Cmd {
                 | Cmd::ChatPin { .. }
                 | Cmd::ChatDelete { .. }
                 | Cmd::ChatUpdate { .. }
+                | Cmd::ChatPicture { .. }
+                | Cmd::ChatPickPicture { .. }
+                | Cmd::ChatClear { .. }
+                | Cmd::LoadPicture { .. }
         )
     }
 }
@@ -107,6 +137,32 @@ struct Shared {
     messages: Vec<ChatMessage>,
     /// Chats with messages not seen yet.
     unread: HashSet<String>,
+    /// Decoded pictures by message id, ready to draw.
+    pictures: HashMap<i64, Picture>,
+}
+
+#[derive(Clone)]
+enum Picture {
+    Ready(Arc<egui::ColorImage>),
+    Failed(String),
+}
+
+/// Pictures are shown at most this wide; larger ones are scaled down once.
+const PICTURE_WIDTH: u32 = 480;
+
+/// Decode a picture and shrink it for the chat pane.
+fn decode_picture(bytes: &[u8]) -> Result<egui::ColorImage> {
+    let img = image::load_from_memory(bytes)?;
+    let img = if img.width() > PICTURE_WIDTH {
+        img.thumbnail(PICTURE_WIDTH, PICTURE_WIDTH * 4)
+    } else {
+        img
+    };
+    let rgba = img.to_rgba8();
+    Ok(egui::ColorImage::from_rgba_unmultiplied(
+        [rgba.width() as usize, rgba.height() as usize],
+        rgba.as_raw(),
+    ))
 }
 
 /// What is dragged: a person.
@@ -157,6 +213,13 @@ pub async fn run(mut api: Api, channel_id: String, channel_name: String) -> Resu
                     renaming: HashMap::new(),
                     confirm_dissolve: None,
                     chat_text: String::new(),
+                    textures: HashMap::new(),
+                    requested: HashSet::new(),
+                    confirm_clear: None,
+                    picture_kb: None,
+                    overlay_secs: crate::config::Config::load()
+                        .map(|c| c.chat.overlay_secs)
+                        .unwrap_or(10),
                 }))
             }),
         )
@@ -237,6 +300,9 @@ async fn worker(
                     }
                     load_rooms(&mut api, &channel_id, &shared).await;
                     ctx.request_repaint();
+                }
+                Some(Update::Event(ServerEvent::Away { .. })) => {
+                    refresh(&mut api, &channel_id, &shared, &ctx).await;
                 }
                 Some(Update::Event(ServerEvent::ChatRoomsChanged)) => {
                     load_rooms(&mut api, &channel_id, &shared).await;
@@ -412,9 +478,86 @@ async fn run_chat(
             api.chat_update(&room, &req).await?;
             load_rooms(api, channel_id, shared).await;
         }
+        Cmd::ChatPicture {
+            room,
+            path,
+            caption,
+        } => {
+            let bytes = tokio::fs::read(&path)
+                .await
+                .map_err(|e| anyhow::anyhow!("reading {}: {e}", path.display()))?;
+            let m = api.chat_post_picture(&room, bytes, caption.trim()).await?;
+            let mut s = shared.lock().expect("panel state");
+            s.error = None;
+            s.status = "Picture posted.".into();
+            if s.chat_room.as_deref() == Some(room.as_str())
+                && !s.messages.iter().any(|x| x.id == m.id)
+            {
+                s.messages.push(m);
+            }
+        }
+        Cmd::ChatPickPicture { room, caption } => {
+            if let Some(path) = pick_picture().await? {
+                Box::pin(run_chat(
+                    api,
+                    channel_id,
+                    shared,
+                    Cmd::ChatPicture {
+                        room,
+                        path,
+                        caption,
+                    },
+                ))
+                .await?;
+            }
+        }
+        Cmd::ChatClear {
+            room,
+            pictures_only,
+        } => {
+            let n = api.chat_clear(&room, pictures_only).await?;
+            shared.lock().expect("panel state").status = format!(
+                "Deleted {n} {}.",
+                if pictures_only {
+                    "pictures"
+                } else {
+                    "messages"
+                }
+            );
+            load_history(api, shared).await;
+        }
+        Cmd::LoadPicture { id } => {
+            let pic = match api.chat_picture(id).await {
+                Ok(bytes) => {
+                    match tokio::task::spawn_blocking(move || decode_picture(&bytes)).await? {
+                        Ok(img) => Picture::Ready(Arc::new(img)),
+                        Err(e) => Picture::Failed(format!("cannot show this picture: {e}")),
+                    }
+                }
+                Err(e) => Picture::Failed(format!("{e:#}")),
+            };
+            shared.lock().expect("panel state").pictures.insert(id, pic);
+        }
         _ => {}
     }
     Ok(())
+}
+
+/// The system file dialog for a picture (Windows).
+#[cfg(windows)]
+async fn pick_picture() -> Result<Option<PathBuf>> {
+    Ok(tokio::task::spawn_blocking(|| {
+        rfd::FileDialog::new()
+            .set_title("Post a picture")
+            .add_filter("Pictures", &["png", "jpg", "jpeg", "gif", "webp"])
+            .pick_file()
+    })
+    .await?)
+}
+
+#[cfg(not(windows))]
+async fn pick_picture() -> Result<Option<PathBuf>> {
+    anyhow::bail!("drop the picture file on this window instead")
 }
 
 /// Do one change; returns a line for the status bar.
@@ -480,6 +623,22 @@ async fn run_cmd(api: &mut Api, channel_id: &str, cmd: Cmd) -> Result<String> {
             let added = api.apply_template(channel_id, &id).await?;
             format!("Added {} groups.", added.len())
         }
+        Cmd::UpdateChannel { req } => {
+            let ch = api.update_channel(channel_id, &req).await?;
+            if ch.voice_activation {
+                "Voice activation allowed in this channel.".into()
+            } else {
+                "Push-to-talk only in this channel.".into()
+            }
+        }
+        Cmd::SetAway { away } => {
+            api.set_away(away).await?;
+            if away {
+                "You are away.".into()
+            } else {
+                "You are back.".into()
+            }
+        }
         // Chat commands go through run_chat.
         _ => String::new(),
     })
@@ -503,6 +662,16 @@ struct Panel {
     confirm_dissolve: Option<String>,
     /// The chat message being typed.
     chat_text: String,
+    /// Pictures uploaded to the GPU, by message id.
+    textures: HashMap<i64, egui::TextureHandle>,
+    /// Pictures asked for.
+    requested: HashSet<i64>,
+    /// Clear was clicked once: Some(pictures only).
+    confirm_clear: Option<bool>,
+    /// The picture limit being edited, in KB.
+    picture_kb: Option<u32>,
+    /// How long chat lines stay in this PC's overlay.
+    overlay_secs: u32,
 }
 
 const COLUMN: f32 = 210.0;
@@ -606,6 +775,44 @@ impl Panel {
             });
             if ui.button("Refresh").clicked() {
                 self.send(Cmd::Refresh);
+            }
+            if let Some(r) = &s.roster {
+                let mut vox = r.channel.voice_activation;
+                if ui
+                    .checkbox(&mut vox, "voice activation allowed")
+                    .on_hover_text(
+                        "Off: push-to-talk only in this channel. On: members may also \
+                         transmit by speaking, above their own threshold.",
+                    )
+                    .changed()
+                {
+                    self.send(Cmd::UpdateChannel {
+                        req: UpdateChannelRequest {
+                            voice_activation: Some(vox),
+                        },
+                    });
+                }
+            }
+            let mut away = s
+                .users
+                .iter()
+                .find(|u| u.id == self.me.id)
+                .map(|u| u.away)
+                .or_else(|| {
+                    s.roster.as_ref().and_then(|r| {
+                        r.members
+                            .iter()
+                            .find(|m| m.user_id == self.me.id)
+                            .map(|m| m.away)
+                    })
+                })
+                .unwrap_or(false);
+            if ui
+                .checkbox(&mut away, "I'm away")
+                .on_hover_text("Others see \"away\" next to your name")
+                .changed()
+            {
+                self.send(Cmd::SetAway { away });
             }
             ui.separator();
             ui.label("New group:");
@@ -795,6 +1002,9 @@ impl Panel {
                     if m.muted {
                         text = format!("{text}  (muted)");
                     }
+                    if m.away {
+                        text = format!("{text}  (away)");
+                    }
                     ui.dnd_drag_source(
                         egui::Id::unique(("member", &m.user_id)),
                         Drag {
@@ -858,7 +1068,13 @@ impl Panel {
                                     user_id: u.id.clone(),
                                     from_group: None,
                                 },
-                                |ui| ui.label(&u.display_name),
+                                |ui| {
+                                    if u.away {
+                                        ui.label(format!("{}  (away)", u.display_name))
+                                    } else {
+                                        ui.label(&u.display_name)
+                                    }
+                                },
                             )
                             .response
                             .on_hover_text(format!("{}. Drag into a group.", u.role));
@@ -940,51 +1156,35 @@ impl Panel {
             return out;
         };
         if room.access.admin {
-            ui.horizontal(|ui| {
-                ui.label("Slow mode:");
-                let mut slow = room.slow_mode_secs;
-                egui::ComboBox::from_id_salt("slow")
-                    .width(70.0)
-                    .selected_text(if slow == 0 {
-                        "off".to_string()
-                    } else {
-                        format!("{slow}s")
-                    })
-                    .show_ui(ui, |ui| {
-                        for v in SLOW_STEPS {
-                            let text = if v == 0 {
-                                "off".to_string()
-                            } else {
-                                format!("{v}s")
-                            };
-                            ui.selectable_value(&mut slow, v, text);
-                        }
-                    });
-                if slow != room.slow_mode_secs {
-                    out.push(Cmd::ChatUpdate {
-                        room: room.id.clone(),
-                        req: UpdateChatRoomRequest {
-                            slow_mode_secs: Some(slow),
-                            ..Default::default()
-                        },
-                    });
-                }
-                let archive = if room.archived { "Reopen" } else { "Archive" };
-                if ui
-                    .small_button(archive)
-                    .on_hover_text("Archived chats are read-only")
-                    .clicked()
-                {
-                    out.push(Cmd::ChatUpdate {
-                        room: room.id.clone(),
-                        req: UpdateChatRoomRequest {
-                            archived: Some(!room.archived),
-                            ..Default::default()
-                        },
-                    });
-                }
-            });
+            egui::CollapsingHeader::new("Chat settings")
+                .id_salt(("chat_settings", &room.id))
+                .show(ui, |ui| self.chat_settings(ui, room, &mut out));
         }
+        egui::CollapsingHeader::new("This PC")
+            .id_salt("this_pc")
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Overlay chat lines stay");
+                    let range = crate::config::OVERLAY_SECS;
+                    let r = ui.add(
+                        egui::DragValue::new(&mut self.overlay_secs)
+                            .range(*range.start()..=*range.end())
+                            .suffix(" s"),
+                    );
+                    if r.changed() {
+                        let secs = self.overlay_secs;
+                        let saved = crate::config::Config::load().and_then(|mut c| {
+                            c.chat.overlay_secs = secs;
+                            c.save()
+                        });
+                        if let Err(e) = saved {
+                            self.shared.lock().expect("panel state").error = Some(format!("{e:#}"));
+                        }
+                    }
+                })
+                .response
+                .on_hover_text("Used the next time you join voice");
+            });
         let pinned: Vec<&ChatMessage> = s.messages.iter().filter(|m| m.pinned).collect();
         if !pinned.is_empty() {
             egui::CollapsingHeader::new(format!("Pinned ({})", pinned.len()))
@@ -997,7 +1197,7 @@ impl Panel {
         }
         ui.separator();
         let can_post = room.access.post && !room.archived;
-        let input_h = 36.0;
+        let input_h = 64.0;
         egui::ScrollArea::vertical()
             .id_salt(("messages", &room.id))
             .stick_to_bottom(true)
@@ -1019,13 +1219,21 @@ impl Panel {
                                 name
                             };
                             ui.add(egui::Label::new(name).selectable(false));
-                            ui.add(egui::Label::new(&m.body).selectable(false).wrap());
+                            if !m.body.is_empty() {
+                                ui.add(egui::Label::new(&m.body).selectable(false).wrap());
+                            }
+                            if let Some(p) = &m.picture {
+                                ui.weak(format!("picture, {} KB", p.bytes.div_ceil(1024)));
+                            }
                             if m.pinned {
                                 ui.weak("(pinned)");
                             }
                         })
                         .response
                         .interact(egui::Sense::click());
+                    if m.picture.is_some() {
+                        self.picture(ui, s, m, &mut out);
+                    }
                     if room.access.admin || mine {
                         let resp = resp.on_hover_text("Right-click for pin and delete");
                         resp.context_menu(|ui| {
@@ -1039,7 +1247,12 @@ impl Panel {
                                     ui.close();
                                 }
                             }
-                            if ui.button("Delete").clicked() {
+                            let label = if m.picture.is_some() {
+                                "Delete picture"
+                            } else {
+                                "Delete"
+                            };
+                            if ui.button(label).clicked() {
                                 out.push(Cmd::ChatDelete { id: m.id });
                                 ui.close();
                             }
@@ -1048,25 +1261,42 @@ impl Panel {
                 }
             });
         ui.separator();
+        let hint = if can_post {
+            "Message (Enter sends)"
+        } else if room.archived {
+            "Archived: read-only"
+        } else if !room.members_may_post {
+            "Only the chat's admins write here"
+        } else {
+            "You can read but not write here"
+        };
+        let edit = ui.add_enabled(
+            can_post,
+            egui::TextEdit::singleline(&mut self.chat_text)
+                .hint_text(hint)
+                .char_limit(fleetcomms_proto::MAX_CHAT_MESSAGE)
+                .desired_width(ui.available_width()),
+        );
+        let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         ui.horizontal(|ui| {
-            let hint = if can_post {
-                "Message (Enter sends)"
-            } else if room.archived {
-                "Archived: read-only"
-            } else {
-                "You can read but not write here"
-            };
-            let edit = ui.add_enabled(
-                can_post,
-                egui::TextEdit::singleline(&mut self.chat_text)
-                    .hint_text(hint)
-                    .char_limit(fleetcomms_proto::MAX_CHAT_MESSAGE)
-                    .desired_width(ui.available_width() - 60.0),
-            );
-            let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             let clicked = ui
                 .add_enabled(can_post, egui::Button::new("Send"))
                 .clicked();
+            let pics = room.access.pictures && !room.archived;
+            let pick = ui
+                .add_enabled(pics, egui::Button::new("Picture..."))
+                .on_hover_text(format!(
+                    "Post a picture (PNG, JPEG, GIF, WebP, up to {} KB); what you typed becomes \
+                     its caption. You can also drop a picture file on this window.",
+                    room.max_picture_kb
+                ))
+                .on_disabled_hover_text("Only the chat's admins post pictures here");
+            if pick.clicked() {
+                out.push(Cmd::ChatPickPicture {
+                    room: room.id.clone(),
+                    caption: std::mem::take(&mut self.chat_text).trim().to_string(),
+                });
+            }
             if (enter || clicked) && !self.chat_text.trim().is_empty() {
                 out.push(Cmd::ChatSend {
                     room: room.id.clone(),
@@ -1079,6 +1309,177 @@ impl Panel {
         out
     }
 }
+
+impl Panel {
+    /// Rules of the open chat, for its admins.
+    fn chat_settings(&mut self, ui: &mut egui::Ui, room: &ChatRoom, out: &mut Vec<Cmd>) {
+        let update = |req: UpdateChatRoomRequest| Cmd::ChatUpdate {
+            room: room.id.clone(),
+            req,
+        };
+        let mut write = room.members_may_post;
+        if ui
+            .checkbox(&mut write, "Members may write")
+            .on_hover_text("Off: only the chat's admins write; members read")
+            .changed()
+        {
+            out.push(update(UpdateChatRoomRequest {
+                members_may_post: Some(write),
+                ..Default::default()
+            }));
+        }
+        let mut pics = room.members_may_post_pictures;
+        if ui
+            .checkbox(&mut pics, "Members may post pictures")
+            .on_hover_text("Admins always may")
+            .changed()
+        {
+            out.push(update(UpdateChatRoomRequest {
+                members_may_post_pictures: Some(pics),
+                ..Default::default()
+            }));
+        }
+        ui.horizontal(|ui| {
+            ui.label("Largest picture:");
+            let kb = self.picture_kb.get_or_insert(room.max_picture_kb);
+            ui.add(
+                egui::DragValue::new(kb)
+                    .range(1..=fleetcomms_proto::MAX_PICTURE_KB)
+                    .speed(16)
+                    .suffix(" KB"),
+            );
+            let kb = *kb;
+            if kb != room.max_picture_kb && ui.small_button("Set").clicked() {
+                out.push(update(UpdateChatRoomRequest {
+                    max_picture_kb: Some(kb),
+                    ..Default::default()
+                }));
+                self.picture_kb = None;
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Slow mode:");
+            let mut slow = room.slow_mode_secs;
+            egui::ComboBox::from_id_salt("slow")
+                .width(70.0)
+                .selected_text(if slow == 0 {
+                    "off".to_string()
+                } else {
+                    format!("{slow}s")
+                })
+                .show_ui(ui, |ui| {
+                    for v in SLOW_STEPS {
+                        let text = if v == 0 {
+                            "off".to_string()
+                        } else {
+                            format!("{v}s")
+                        };
+                        ui.selectable_value(&mut slow, v, text);
+                    }
+                });
+            if slow != room.slow_mode_secs {
+                out.push(update(UpdateChatRoomRequest {
+                    slow_mode_secs: Some(slow),
+                    ..Default::default()
+                }));
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Delete messages after:");
+            let mut days = room.retention_days.unwrap_or(0);
+            let label = |d: u32| {
+                if d == 0 {
+                    "never".to_string()
+                } else {
+                    format!("{d} days")
+                }
+            };
+            egui::ComboBox::from_id_salt("retention")
+                .width(80.0)
+                .selected_text(label(days))
+                .show_ui(ui, |ui| {
+                    for d in RETENTION_STEPS {
+                        ui.selectable_value(&mut days, d, label(d));
+                    }
+                });
+            if days != room.retention_days.unwrap_or(0) {
+                out.push(update(UpdateChatRoomRequest {
+                    retention_days: Some(days),
+                    ..Default::default()
+                }));
+            }
+        });
+        ui.horizontal(|ui| {
+            let archive = if room.archived { "Reopen" } else { "Archive" };
+            if ui
+                .small_button(archive)
+                .on_hover_text("Archived chats are read-only")
+                .clicked()
+            {
+                out.push(update(UpdateChatRoomRequest {
+                    archived: Some(!room.archived),
+                    ..Default::default()
+                }));
+            }
+            if ui.small_button("Delete all pictures").clicked() {
+                self.confirm_clear = Some(true);
+            }
+            if ui.small_button("Delete all messages").clicked() {
+                self.confirm_clear = Some(false);
+            }
+        });
+        if let Some(pictures_only) = self.confirm_clear {
+            ui.horizontal(|ui| {
+                ui.colored_label(
+                    egui::Color32::from_rgb(230, 150, 60),
+                    if pictures_only {
+                        "Delete every picture in this chat?"
+                    } else {
+                        "Delete every message in this chat?"
+                    },
+                );
+                if ui.small_button("Yes").clicked() {
+                    out.push(Cmd::ChatClear {
+                        room: room.id.clone(),
+                        pictures_only,
+                    });
+                    self.confirm_clear = None;
+                }
+                if ui.small_button("No").clicked() {
+                    self.confirm_clear = None;
+                }
+            });
+        }
+    }
+
+    /// A picture in the message list: drawn when loaded, asked for otherwise.
+    fn picture(&mut self, ui: &mut egui::Ui, s: &Shared, m: &ChatMessage, out: &mut Vec<Cmd>) {
+        match s.pictures.get(&m.id) {
+            Some(Picture::Ready(img)) => {
+                let tex = self.textures.entry(m.id).or_insert_with(|| {
+                    ui.ctx().load_texture(
+                        format!("picture-{}", m.id),
+                        (**img).clone(),
+                        egui::TextureOptions::LINEAR,
+                    )
+                });
+                let max = ui.available_width().min(PICTURE_WIDTH as f32);
+                ui.add(egui::Image::new(&*tex).max_width(max));
+            }
+            Some(Picture::Failed(e)) => {
+                ui.weak(e);
+            }
+            None => {
+                if self.requested.insert(m.id) {
+                    out.push(Cmd::LoadPicture { id: m.id });
+                }
+                ui.weak("loading picture...");
+            }
+        }
+    }
+}
+
+const RETENTION_STEPS: [u32; 6] = [0, 1, 7, 30, 90, 365];
 
 impl eframe::App for Panel {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -1096,11 +1497,42 @@ impl eframe::App for Panel {
                 chat_room: s.chat_room.clone(),
                 messages: s.messages.clone(),
                 unread: s.unread.clone(),
+                pictures: s.pictures.clone(),
             }
         };
         egui::Panel::top("top").show(ui, |ui| {
             self.top_bar(ui, &snapshot);
         });
+        // A picture file dropped on the window goes to the open chat.
+        let dropped: Vec<PathBuf> = ui.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect()
+        });
+        if !dropped.is_empty() {
+            let open = snapshot
+                .chat_room
+                .as_ref()
+                .and_then(|id| snapshot.rooms.iter().find(|r| &r.id == id));
+            match open {
+                Some(r) if r.access.pictures && !r.archived => {
+                    for path in dropped {
+                        self.send(Cmd::ChatPicture {
+                            room: r.id.clone(),
+                            path,
+                            caption: String::new(),
+                        });
+                    }
+                }
+                _ => {
+                    self.shared.lock().expect("panel state").error =
+                        Some("You cannot post pictures in the open chat.".into());
+                }
+            }
+        }
         egui::Panel::right("chat")
             .resizable(true)
             .default_size(340.0)

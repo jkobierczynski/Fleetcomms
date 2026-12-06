@@ -6,8 +6,13 @@
 //! administer comes from `fleetcomms_proto::chat_access`; this module works
 //! out the facts it needs from the database.
 //!
-//! Messages are stored as plain text for now. End-to-end encryption with MLS
-//! groups is build step 7.
+//! Admins of a chat can let only themselves write in it, allow pictures for
+//! members (admins may always post them), cap picture size, and clear its
+//! messages or just its pictures. Pictures live in the database next to
+//! their message and go with it.
+//!
+//! Messages and pictures are stored unencrypted for now. End-to-end
+//! encryption with MLS groups is build step 7.
 
 use crate::auth::AuthUser;
 use crate::db::{self, Db, now};
@@ -15,7 +20,10 @@ use crate::error::ApiError;
 use crate::plan::Ctx;
 use crate::{AppState, Audience};
 use anyhow::Result;
-use axum::extract::{Path, Query, State};
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::http::header;
+use axum::response::IntoResponse;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use fleetcomms_proto::*;
@@ -30,6 +38,12 @@ pub fn router() -> Router<AppState> {
         .route("/chat/rooms", get(list_rooms))
         .route("/chat/rooms/{id}", axum::routing::patch(update_room))
         .route("/chat/rooms/{id}/messages", get(history).post(post_message))
+        .route(
+            "/chat/rooms/{id}/pictures",
+            post(post_picture).layer(DefaultBodyLimit::max(MAX_PICTURE_KB as usize * 1024)),
+        )
+        .route("/chat/rooms/{id}/clear", post(clear))
+        .route("/chat/pictures/{id}", get(get_picture))
         .route("/chat/rooms/{id}/mute", post(mute))
         .route("/chat/rooms/{id}/members", post(member))
         .route("/chat/messages/{id}", delete(delete_message))
@@ -50,6 +64,9 @@ pub struct RoomRow {
     pub slow_mode_secs: u32,
     pub retention_days: Option<u32>,
     pub archived: bool,
+    pub members_may_post: bool,
+    pub members_may_post_pictures: bool,
+    pub max_picture_kb: u32,
 }
 
 fn parse_kind(s: &str) -> Result<ChatKind> {
@@ -77,6 +94,9 @@ fn row_to_room(r: &sqlx::sqlite::SqliteRow) -> Result<RoomRow> {
             .try_get::<Option<i64>, _>("retention_days")?
             .map(|d| d as u32),
         archived: r.try_get::<i64, _>("archived")? != 0,
+        members_may_post: r.try_get::<i64, _>("members_may_post")? != 0,
+        members_may_post_pictures: r.try_get::<i64, _>("members_may_post_pictures")? != 0,
+        max_picture_kb: r.try_get::<i64, _>("max_picture_kb")? as u32,
     })
 }
 
@@ -232,9 +252,13 @@ pub async fn seat(db: &Db, cache: &mut Cache, user: &db::User, room: &RoomRow) -
         }
     }
     let mut access = chat_access(room.kind, who);
+    if !room.members_may_post && !access.admin {
+        access.post = false;
+    }
     if room.archived {
         access.post = false;
     }
+    access.pictures = access.post && (access.pictures || room.members_may_post_pictures);
     if access.admin {
         since = None;
     }
@@ -313,6 +337,29 @@ async fn room_name(
     })
 }
 
+fn to_api(
+    room: RoomRow,
+    seat: Seat,
+    name: String,
+    channel_id: Option<String>,
+    last: Option<i64>,
+) -> ChatRoom {
+    ChatRoom {
+        id: room.id,
+        kind: room.kind,
+        name,
+        channel_id,
+        access: seat.access,
+        slow_mode_secs: room.slow_mode_secs,
+        retention_days: room.retention_days,
+        archived: room.archived,
+        last_message_id: last,
+        members_may_post: room.members_may_post,
+        members_may_post_pictures: room.members_may_post_pictures,
+        max_picture_kb: room.max_picture_kb,
+    }
+}
+
 // --- handlers -----------------------------------------------------------------------
 
 async fn list_rooms(
@@ -338,17 +385,8 @@ async fn list_rooms(
             continue;
         }
         let (name, channel_id) = room_name(&s.db, &room, &me.id, &chans).await?;
-        out.push(ChatRoom {
-            last_message_id: last.get(&room.id).copied(),
-            id: room.id,
-            kind: room.kind,
-            name,
-            channel_id,
-            access: seat.access,
-            slow_mode_secs: room.slow_mode_secs,
-            retention_days: room.retention_days,
-            archived: room.archived,
-        });
+        let last = last.get(&room.id).copied();
+        out.push(to_api(room, seat, name, channel_id, last));
     }
     out.sort_by(|a, b| (a.kind, &a.name).cmp(&(b.kind, &b.name)));
     Ok(Json(out))
@@ -363,11 +401,23 @@ fn row_to_message(r: &sqlx::sqlite::SqliteRow) -> Result<ChatMessage> {
         body: r.try_get("body")?,
         at: r.try_get("at")?,
         pinned: r.try_get::<i64, _>("pinned")? != 0,
+        picture: r
+            .try_get::<Option<String>, _>("pmime")?
+            .map(|mime| -> Result<ChatPicture> {
+                Ok(ChatPicture {
+                    mime,
+                    bytes: r.try_get::<i64, _>("psize")? as u32,
+                })
+            })
+            .transpose()?,
     })
 }
 
-const MESSAGE_COLS: &str =
-    "m.id, m.room_id, m.author_id, u.display_name AS author_name, m.body, m.at, m.pinned";
+/// Columns for `row_to_message`, with `FROM MESSAGE_FROM`.
+const MESSAGE_COLS: &str = "m.id, m.room_id, m.author_id, u.display_name AS author_name, m.body, \
+     m.at, m.pinned, p.mime AS pmime, length(p.bytes) AS psize";
+const MESSAGE_FROM: &str = "chat_messages m JOIN users u ON u.id = m.author_id \
+     LEFT JOIN chat_pictures p ON p.message_id = m.id";
 
 #[derive(Deserialize)]
 struct HistoryQuery {
@@ -388,7 +438,7 @@ async fn history(
     let me = caller(&s, &c).await?;
     let (room, seat) = room_and_seat(&s, &me, &id).await?;
     let rows = sqlx::query(&format!(
-        "SELECT {MESSAGE_COLS} FROM chat_messages m JOIN users u ON u.id = m.author_id
+        "SELECT {MESSAGE_COLS} FROM {MESSAGE_FROM}
          WHERE m.room_id = ?1 AND m.id < ?2 AND m.at >= ?3 AND (?4 = 0 OR m.pinned = 1)
          ORDER BY m.id DESC LIMIT ?5"
     ))
@@ -408,27 +458,18 @@ async fn history(
     Ok(Json(msgs))
 }
 
-async fn post_message(
-    State(s): State<AppState>,
-    AuthUser(c): AuthUser,
-    Path(id): Path<String>,
-    Json(req): Json<PostMessageRequest>,
-) -> ApiResult<Json<ChatMessage>> {
-    let me = caller(&s, &c).await?;
-    let (room, seat) = room_and_seat(&s, &me, &id).await?;
+/// Whether `me` may post in `room` now: not archived, allowed to write, not
+/// muted, not held back by slow mode. Returns the time to stamp the message.
+async fn check_post(s: &AppState, room: &RoomRow, seat: &Seat, me: &db::User) -> ApiResult<i64> {
     if room.archived {
         return Err(ApiError::Forbidden("this chat is archived".into()));
     }
     if !seat.access.post {
-        return Err(ApiError::Forbidden(
-            "you can read this chat but not post in it".into(),
-        ));
-    }
-    let body = req.body.trim();
-    if body.is_empty() || body.chars().count() > MAX_CHAT_MESSAGE {
-        return Err(ApiError::BadRequest(format!(
-            "a message is 1 to {MAX_CHAT_MESSAGE} characters"
-        )));
+        return Err(ApiError::Forbidden(if room.members_may_post {
+            "you can read this chat but not post in it".into()
+        } else {
+            "only the chat's admins write in this chat".into()
+        }));
     }
     let t = now();
     if !seat.access.admin {
@@ -468,6 +509,24 @@ async fn post_message(
             }
         }
     }
+    Ok(t)
+}
+
+async fn post_message(
+    State(s): State<AppState>,
+    AuthUser(c): AuthUser,
+    Path(id): Path<String>,
+    Json(req): Json<PostMessageRequest>,
+) -> ApiResult<Json<ChatMessage>> {
+    let me = caller(&s, &c).await?;
+    let (room, seat) = room_and_seat(&s, &me, &id).await?;
+    let t = check_post(&s, &room, &seat, &me).await?;
+    let body = req.body.trim();
+    if body.is_empty() || body.chars().count() > MAX_CHAT_MESSAGE {
+        return Err(ApiError::BadRequest(format!(
+            "a message is 1 to {MAX_CHAT_MESSAGE} characters"
+        )));
+    }
     let msg_id: i64 = sqlx::query(
         "INSERT INTO chat_messages (room_id, author_id, body, at) VALUES (?, ?, ?, ?) RETURNING id",
     )
@@ -487,6 +546,7 @@ async fn post_message(
         body: body.to_string(),
         at: t,
         pinned: false,
+        picture: None,
     };
     s.send(
         Audience::Room(room.id.clone()),
@@ -495,6 +555,178 @@ async fn post_message(
         },
     );
     Ok(Json(message))
+}
+
+#[derive(Deserialize)]
+struct PictureQuery {
+    #[serde(default)]
+    caption: String,
+}
+
+/// `POST /chat/rooms/{id}/pictures?caption=...` with the picture as the body.
+async fn post_picture(
+    State(s): State<AppState>,
+    AuthUser(c): AuthUser,
+    Path(id): Path<String>,
+    Query(q): Query<PictureQuery>,
+    body: Bytes,
+) -> ApiResult<Json<ChatMessage>> {
+    let me = caller(&s, &c).await?;
+    let (room, seat) = room_and_seat(&s, &me, &id).await?;
+    let t = check_post(&s, &room, &seat, &me).await?;
+    if !seat.access.pictures {
+        return Err(ApiError::Forbidden(
+            "only the chat's admins post pictures here".into(),
+        ));
+    }
+    let limit = room.max_picture_kb.clamp(1, MAX_PICTURE_KB) as usize * 1024;
+    if body.is_empty() {
+        return Err(ApiError::BadRequest("the picture is empty".into()));
+    }
+    if body.len() > limit {
+        return Err(ApiError::BadRequest(format!(
+            "the picture is {} KB; this chat takes up to {} KB",
+            body.len().div_ceil(1024),
+            room.max_picture_kb
+        )));
+    }
+    let Some(mime) = sniff_picture(&body) else {
+        return Err(ApiError::BadRequest(
+            "only PNG, JPEG, GIF and WebP pictures".into(),
+        ));
+    };
+    let caption = q.caption.trim();
+    if caption.chars().count() > MAX_CHAT_MESSAGE {
+        return Err(ApiError::BadRequest(format!(
+            "a caption is at most {MAX_CHAT_MESSAGE} characters"
+        )));
+    }
+    let mut tx = s.db.begin().await.map_err(anyhow::Error::from)?;
+    let msg_id: i64 = sqlx::query(
+        "INSERT INTO chat_messages (room_id, author_id, body, at) VALUES (?, ?, ?, ?) RETURNING id",
+    )
+    .bind(&room.id)
+    .bind(&me.id)
+    .bind(caption)
+    .bind(t)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(anyhow::Error::from)?
+    .get("id");
+    sqlx::query("INSERT INTO chat_pictures (message_id, mime, bytes) VALUES (?, ?, ?)")
+        .bind(msg_id)
+        .bind(mime)
+        .bind(body.as_ref())
+        .execute(&mut *tx)
+        .await
+        .map_err(anyhow::Error::from)?;
+    tx.commit().await.map_err(anyhow::Error::from)?;
+    let message = ChatMessage {
+        id: msg_id,
+        room_id: room.id.clone(),
+        author_id: me.id.clone(),
+        author_name: me.display_name.clone(),
+        body: caption.to_string(),
+        at: t,
+        pinned: false,
+        picture: Some(ChatPicture {
+            mime: mime.into(),
+            bytes: body.len() as u32,
+        }),
+    };
+    s.send(
+        Audience::Room(room.id.clone()),
+        ServerEvent::Chat {
+            message: message.clone(),
+        },
+    );
+    Ok(Json(message))
+}
+
+/// `GET /chat/pictures/{message id}`: the picture, for people who can read
+/// the message.
+async fn get_picture(
+    State(s): State<AppState>,
+    AuthUser(c): AuthUser,
+    Path(id): Path<i64>,
+) -> ApiResult<axum::response::Response> {
+    let me = caller(&s, &c).await?;
+    let row = sqlx::query(
+        "SELECT m.room_id, m.at, p.mime, p.bytes FROM chat_pictures p
+         JOIN chat_messages m ON m.id = p.message_id WHERE p.message_id = ?",
+    )
+    .bind(id)
+    .fetch_optional(&s.db)
+    .await
+    .map_err(anyhow::Error::from)?
+    .ok_or_else(|| ApiError::NotFound("no such picture".into()))?;
+    let room_id: String = row.get("room_id");
+    let at: i64 = row.get("at");
+    let (_, seat) = room_and_seat(&s, &me, &room_id).await?;
+    if seat.since.is_some_and(|since| at < since) {
+        return Err(ApiError::NotFound("no such picture".into()));
+    }
+    let mime: String = row.get("mime");
+    let bytes: Vec<u8> = row.get("bytes");
+    Ok((
+        [
+            (header::CONTENT_TYPE, mime),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".into()),
+            (header::CACHE_CONTROL, "private, max-age=86400".into()),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "default-src 'none'; sandbox".into(),
+            ),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+/// `POST /chat/rooms/{id}/clear`: delete all messages, or only the pictures.
+async fn clear(
+    State(s): State<AppState>,
+    AuthUser(c): AuthUser,
+    Path(id): Path<String>,
+    Json(req): Json<ClearChatRequest>,
+) -> ApiResult<Json<u64>> {
+    let me = caller(&s, &c).await?;
+    let (room, seat) = room_and_seat(&s, &me, &id).await?;
+    if !seat.access.admin {
+        return Err(ApiError::Forbidden(
+            "only the chat's admins clear it".into(),
+        ));
+    }
+    let sql = if req.pictures_only {
+        "DELETE FROM chat_messages WHERE room_id = ?
+         AND id IN (SELECT message_id FROM chat_pictures)"
+    } else {
+        "DELETE FROM chat_messages WHERE room_id = ?"
+    };
+    let n = sqlx::query(sql)
+        .bind(&room.id)
+        .execute(&s.db)
+        .await
+        .map_err(anyhow::Error::from)?
+        .rows_affected();
+    db::audit(
+        &s.db,
+        &me.id,
+        if req.pictures_only {
+            "chat_pictures_cleared"
+        } else {
+            "chat_cleared"
+        },
+        &format!("{} ({n} messages)", room.id),
+    )
+    .await;
+    s.send(
+        Audience::Room(room.id.clone()),
+        ServerEvent::ChatChanged {
+            room_id: room.id.clone(),
+        },
+    );
+    Ok(Json(n))
 }
 
 async fn message_room(s: &AppState, id: i64) -> ApiResult<(String, String)> {
@@ -590,6 +822,14 @@ async fn update_room(
         Some(n) => Some(check_name(n)?),
         None => None,
     };
+    if req
+        .max_picture_kb
+        .is_some_and(|kb| kb == 0 || kb > MAX_PICTURE_KB)
+    {
+        return Err(ApiError::BadRequest(format!(
+            "the picture limit is 1 to {MAX_PICTURE_KB} KB"
+        )));
+    }
     if req.slow_mode_secs.is_some_and(|s| s > 3600) {
         return Err(ApiError::BadRequest(
             "slow mode is at most 3600 seconds".into(),
@@ -604,7 +844,10 @@ async fn update_room(
              slow_mode_secs = COALESCE(?2, slow_mode_secs),
              retention_days = CASE WHEN ?3 THEN ?4 ELSE retention_days END,
              archived = COALESCE(?5, archived),
-             name = COALESCE(?6, name)
+             name = COALESCE(?6, name),
+             members_may_post = COALESCE(?7, members_may_post),
+             members_may_post_pictures = COALESCE(?8, members_may_post_pictures),
+             max_picture_kb = COALESCE(?9, max_picture_kb)
          WHERE id = ?1",
     )
     .bind(&room.id)
@@ -613,6 +856,9 @@ async fn update_room(
     .bind(retention.flatten())
     .bind(req.archived.map(|b| b as i64))
     .bind(name)
+    .bind(req.members_may_post.map(|b| b as i64))
+    .bind(req.members_may_post_pictures.map(|b| b as i64))
+    .bind(req.max_picture_kb.map(|v| v as i64))
     .execute(&s.db)
     .await
     .map_err(anyhow::Error::from)?;
@@ -634,17 +880,7 @@ async fn update_room(
     let seat = seat_for(&s, &me, &room).await?;
     let chans = db::list_channels(&s.db).await?;
     let (name, channel_id) = room_name(&s.db, &room, &me.id, &chans).await?;
-    Ok(Json(ChatRoom {
-        id: room.id,
-        kind: room.kind,
-        name,
-        channel_id,
-        access: seat.access,
-        slow_mode_secs: room.slow_mode_secs,
-        retention_days: room.retention_days,
-        archived: room.archived,
-        last_message_id: None,
-    }))
+    Ok(Json(to_api(room, seat, name, channel_id, None)))
 }
 
 async fn seat_for(s: &AppState, me: &db::User, room: &RoomRow) -> ApiResult<Seat> {

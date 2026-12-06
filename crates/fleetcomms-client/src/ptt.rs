@@ -34,6 +34,10 @@ pub enum Input {
     Canned(usize),
     /// The overlay's text box closed.
     Typed(fleetcomms_overlay::TypingDone),
+    /// Voice activation heard speech (true) or silence (false).
+    Vad(bool),
+    /// "a" in the terminal: away / back.
+    ToggleAway,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,6 +150,9 @@ pub fn spawn(key: Option<KeyCode>, tx: mpsc::UnboundedSender<Input>) -> Result<R
                 break;
             }
             if Some(code) != key {
+                if code == KeyCode::Char('a') && k.kind == KeyEventKind::Press {
+                    let _ = tx.send(Input::ToggleAway);
+                }
                 continue; // Unbound keys are dropped here and never stored.
             }
             let next = match (mode, k.kind) {

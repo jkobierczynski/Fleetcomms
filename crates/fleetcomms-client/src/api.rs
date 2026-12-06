@@ -319,6 +319,66 @@ impl Api {
         self.authed(|h| h.post(&url).json(&req)).await
     }
 
+    /// Post a picture (PNG, JPEG, GIF or WebP) with an optional caption.
+    pub async fn chat_post_picture(
+        &mut self,
+        room: &str,
+        bytes: Vec<u8>,
+        caption: &str,
+    ) -> Result<ChatMessage> {
+        let mut url = url::Url::parse(&self.url(&format!("/chat/rooms/{room}/pictures")))?;
+        if !caption.is_empty() {
+            url.query_pairs_mut().append_pair("caption", caption);
+        }
+        let url = url.to_string();
+        self.authed(|h| {
+            h.post(&url)
+                .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+                .body(bytes.clone())
+        })
+        .await
+    }
+
+    /// A picture's bytes.
+    pub async fn chat_picture(&mut self, message: i64) -> Result<Vec<u8>> {
+        let url = self.url(&format!("/chat/pictures/{message}"));
+        for attempt in 0..2 {
+            let token = self.access_token.clone().context("not signed in")?;
+            let resp = self.http.get(&url).bearer_auth(token).send().await?;
+            if resp.status() == reqwest::StatusCode::UNAUTHORIZED && attempt == 0 {
+                self.refresh().await?;
+                continue;
+            }
+            if resp.status().is_success() {
+                return Ok(resp.bytes().await?.to_vec());
+            }
+            return Self::parse(resp).await;
+        }
+        unreachable!()
+    }
+
+    /// Delete a chat's messages, or only its pictures; returns how many.
+    pub async fn chat_clear(&mut self, room: &str, pictures_only: bool) -> Result<u64> {
+        let url = self.url(&format!("/chat/rooms/{room}/clear"));
+        let req = ClearChatRequest { pictures_only };
+        self.authed(|h| h.post(&url).json(&req)).await
+    }
+
+    pub async fn update_channel(
+        &mut self,
+        channel_id: &str,
+        req: &UpdateChannelRequest,
+    ) -> Result<Channel> {
+        let url = self.url(&format!("/channels/{channel_id}"));
+        self.authed(|h| h.patch(&url).json(req)).await
+    }
+
+    pub async fn set_away(&mut self, away: bool) -> Result<()> {
+        let url = self.url("/me/status");
+        let req = StatusRequest { away };
+        self.authed_empty(|h| h.put(&url).json(&req)).await
+    }
+
     pub async fn templates(&mut self) -> Result<Vec<Template>> {
         let url = self.url("/templates");
         self.authed(|h| h.get(&url)).await

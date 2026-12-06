@@ -86,6 +86,36 @@ pub enum ChatCmd {
         #[command(subcommand)]
         cmd: Option<CannedCmd>,
     },
+    /// Post a picture (PNG, JPEG, GIF or WebP): `chat picture "Org chat" route.png Tonight's route`
+    Picture {
+        room: String,
+        file: std::path::PathBuf,
+        #[arg(trailing_var_arg = true)]
+        caption: Vec<String>,
+    },
+    /// Save a picture from a message: `chat save-picture 42 route.png`
+    SavePicture { id: i64, file: std::path::PathBuf },
+    /// Delete all of a chat's messages, or with --pictures only its pictures (admins).
+    Clear {
+        room: String,
+        #[arg(long)]
+        pictures: bool,
+    },
+    /// A chat's rules (admins): `chat rules "Org chat" --members-write off --member-pictures on --picture-kb 2048`
+    Rules {
+        room: String,
+        /// Whether members may write; off leaves the chat to its admins.
+        #[arg(long)]
+        members_write: Option<OnOff>,
+        /// Whether members may post pictures (admins always may).
+        #[arg(long)]
+        member_pictures: Option<OnOff>,
+        /// The largest picture, in KB.
+        #[arg(long)]
+        picture_kb: Option<u32>,
+    },
+    /// How long chat lines stay in the overlay: `chat overlay-seconds 20`
+    OverlaySeconds { seconds: u32 },
     /// Read incoming chat aloud while in voice: `chat speak on --rate 2`.
     Speak {
         /// on or off; without it, shows the setting.
@@ -218,6 +248,16 @@ pub async fn settings(cmd: ChatCmd) -> Result<Option<ChatCmd>> {
                 );
             }
         }
+        ChatCmd::OverlaySeconds { seconds } => {
+            let range = crate::config::OVERLAY_SECS;
+            if !range.contains(&seconds) {
+                bail!("pick {} to {} seconds", range.start(), range.end());
+            }
+            let mut cfg = Config::load()?;
+            cfg.chat.overlay_secs = seconds;
+            cfg.save()?;
+            println!("Chat lines stay in the overlay for {seconds} seconds.");
+        }
         ChatCmd::Speak {
             state,
             rate,
@@ -282,7 +322,16 @@ pub fn tag(room: &ChatRoom) -> String {
 
 pub fn line(room: &str, m: &ChatMessage) -> String {
     let pin = if m.pinned { " [pinned]" } else { "" };
-    format!("[{room}] {}: {}  (#{}){pin}", m.author_name, m.body, m.id)
+    format!("[{room}] {}: {}  (#{}){pin}", m.author_name, text(m), m.id)
+}
+
+/// The message as one line of text; pictures show as a marker with their size.
+pub fn text(m: &ChatMessage) -> String {
+    match &m.picture {
+        Some(p) if m.body.is_empty() => format!("[picture, {} KB]", p.bytes.div_ceil(1024)),
+        Some(p) => format!("[picture, {} KB] {}", p.bytes.div_ceil(1024), m.body),
+        None => m.body.clone(),
+    }
 }
 
 async fn find_room(api: &mut Api, input: &str) -> Result<ChatRoom> {
@@ -476,7 +525,81 @@ pub async fn run(api: &mut Api, cmd: ChatCmd) -> Result<()> {
             }
         }
         // Handled by `settings` before an API client is made.
-        ChatCmd::Hotkey { .. } | ChatCmd::Canned { .. } | ChatCmd::Speak { .. } => {
+        ChatCmd::Picture {
+            room,
+            file,
+            caption,
+        } => {
+            let r = find_room(api, &room).await?;
+            let bytes = std::fs::read(&file)
+                .map_err(|e| anyhow::anyhow!("reading {}: {e}", file.display()))?;
+            let m = api
+                .chat_post_picture(&r.id, bytes, caption.join(" ").trim())
+                .await?;
+            println!("{}", line(&tag(&r), &m));
+        }
+        ChatCmd::SavePicture { id, file } => {
+            let bytes = api.chat_picture(id).await?;
+            std::fs::write(&file, &bytes)
+                .map_err(|e| anyhow::anyhow!("writing {}: {e}", file.display()))?;
+            println!(
+                "Saved {} KB to {}.",
+                bytes.len().div_ceil(1024),
+                file.display()
+            );
+        }
+        ChatCmd::Clear { room, pictures } => {
+            let r = find_room(api, &room).await?;
+            let n = api.chat_clear(&r.id, pictures).await?;
+            println!(
+                "Deleted {n} {} from {}.",
+                if pictures { "pictures" } else { "messages" },
+                r.name
+            );
+        }
+        ChatCmd::Rules {
+            room,
+            members_write,
+            member_pictures,
+            picture_kb,
+        } => {
+            let r = find_room(api, &room).await?;
+            let changed =
+                members_write.is_some() || member_pictures.is_some() || picture_kb.is_some();
+            let r = if changed {
+                let req = UpdateChatRoomRequest {
+                    members_may_post: members_write.map(|v| v == OnOff::On),
+                    members_may_post_pictures: member_pictures.map(|v| v == OnOff::On),
+                    max_picture_kb: picture_kb,
+                    ..Default::default()
+                };
+                api.chat_update(&r.id, &req).await?
+            } else {
+                r
+            };
+            println!("{}:", r.name);
+            println!(
+                "  members {}",
+                if r.members_may_post {
+                    "write"
+                } else {
+                    "only read (admins write)"
+                }
+            );
+            println!(
+                "  pictures: {}, up to {} KB",
+                if r.members_may_post_pictures {
+                    "everyone who writes"
+                } else {
+                    "admins only"
+                },
+                r.max_picture_kb
+            );
+        }
+        ChatCmd::Hotkey { .. }
+        | ChatCmd::Canned { .. }
+        | ChatCmd::Speak { .. }
+        | ChatCmd::OverlaySeconds { .. } => {
             Box::pin(settings(cmd)).await?;
         }
     }

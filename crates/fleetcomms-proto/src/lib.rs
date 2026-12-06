@@ -187,6 +187,23 @@ pub struct Channel {
     pub id: String,
     pub name: String,
     pub groups: Vec<Group>,
+    /// Members may use voice activation; otherwise push-to-talk only.
+    #[serde(default)]
+    pub voice_activation: bool,
+}
+
+/// `PATCH /channels/{id}`: change only the fields that are set (people who
+/// run the channel).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateChannelRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_activation: Option<bool>,
+}
+
+/// `PUT /me/status`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StatusRequest {
+    pub away: bool,
 }
 
 /// A squad group, or the channel's command net (at most one per channel).
@@ -260,6 +277,9 @@ pub struct Member {
     /// Muted in this channel: listen only.
     #[serde(default)]
     pub muted: bool,
+    /// Set themselves away.
+    #[serde(default)]
+    pub away: bool,
 }
 
 /// `GET /channels/{id}/roster`.
@@ -277,6 +297,8 @@ pub struct UserSummary {
     pub id: String,
     pub display_name: String,
     pub role: AppRole,
+    #[serde(default)]
+    pub away: bool,
 }
 
 /// `POST /channels/{id}/assign`: put a member in a group (moves them if
@@ -378,6 +400,9 @@ pub struct VoicePlan {
     pub url: String,
     pub channel: String,
     pub grants: Vec<NetGrant>,
+    /// The channel allows voice activation; otherwise push-to-talk only.
+    #[serde(default)]
+    pub voice_activation: bool,
 }
 
 /// Pushed by the org server over `GET /events` (WebSocket, JSON text frames).
@@ -396,6 +421,8 @@ pub enum ServerEvent {
     ChatChanged { room_id: String },
     /// Rooms appeared, were archived or your access changed: list them again.
     ChatRoomsChanged,
+    /// Someone set themselves away or back.
+    Away { user_id: String, away: bool },
 }
 
 /// Who someone is in a channel, for working out their nets.

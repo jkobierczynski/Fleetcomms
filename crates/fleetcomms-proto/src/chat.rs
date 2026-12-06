@@ -57,6 +57,10 @@ pub struct ChatAccess {
     /// Pin, slow mode, mute members, retention, archive (and, for ad-hoc
     /// groups, add and remove members).
     pub admin: bool,
+    /// May post pictures: the chat's admins, and members where the admins
+    /// allow it.
+    #[serde(default)]
+    pub pictures: bool,
 }
 
 impl ChatAccess {
@@ -64,6 +68,7 @@ impl ChatAccess {
         read: false,
         post: false,
         admin: false,
+        pictures: false,
     };
 
     fn rw(ok: bool, admin: bool) -> Self {
@@ -71,6 +76,7 @@ impl ChatAccess {
             read: ok || admin,
             post: ok || admin,
             admin,
+            pictures: admin,
         }
     }
 }
@@ -87,6 +93,7 @@ pub fn chat_access(kind: ChatKind, who: ChatStanding) -> ChatAccess {
             read: !guest,
             post: role >= AppRole::FleetCommand,
             admin: org_admin,
+            pictures: org_admin,
         },
         ChatKind::Org => ChatAccess::rw(!guest, org_admin),
         // Guests get the channel chat of the op they joined, and nothing else.
@@ -102,6 +109,7 @@ pub fn chat_access(kind: ChatKind, who: ChatStanding) -> ChatAccess {
             read: who.member,
             post: who.member && !guest,
             admin: false,
+            pictures: false,
         },
     }
 }
@@ -127,6 +135,51 @@ pub struct ChatRoom {
     /// Id of the newest message, to spot unread rooms.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_message_id: Option<i64>,
+    /// When false only the chat's admins write in it.
+    #[serde(default = "crate::yes")]
+    pub members_may_post: bool,
+    /// When true members may post pictures too (admins always may).
+    #[serde(default)]
+    pub members_may_post_pictures: bool,
+    /// The largest picture this chat takes, in KB.
+    #[serde(default = "default_picture_kb")]
+    pub max_picture_kb: u32,
+}
+
+fn default_picture_kb() -> u32 {
+    DEFAULT_PICTURE_KB
+}
+
+/// The picture size limit of a new chat, in KB.
+pub const DEFAULT_PICTURE_KB: u32 = 1024;
+/// The largest limit an admin can set, in KB.
+pub const MAX_PICTURE_KB: u32 = 8192;
+
+/// The picture formats chat takes (no SVG: it can carry scripts).
+pub const PICTURE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+
+/// The picture type from its first bytes, whatever the sender claims.
+pub fn sniff_picture(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+/// A picture attached to a message. Fetch it from
+/// `GET /chat/pictures/{message id}`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChatPicture {
+    /// One of [`PICTURE_TYPES`].
+    pub mime: String,
+    pub bytes: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -139,6 +192,9 @@ pub struct ChatMessage {
     /// Unix seconds.
     pub at: i64,
     pub pinned: bool,
+    /// Set when the message is a picture; `body` is then its caption (may be empty).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture: Option<ChatPicture>,
 }
 
 /// The longest message, in characters.
@@ -162,6 +218,22 @@ pub struct UpdateChatRoomRequest {
     /// Ad-hoc groups only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// false: only the chat's admins write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub members_may_post: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub members_may_post_pictures: Option<bool>,
+    /// 1 to [`MAX_PICTURE_KB`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_picture_kb: Option<u32>,
+}
+
+/// `POST /chat/rooms/{id}/clear`: delete a chat's messages (admins).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ClearChatRequest {
+    /// Only the pictures; text messages stay.
+    #[serde(default)]
+    pub pictures_only: bool,
 }
 
 /// `POST /chat/rooms/{id}/mute`: stop someone posting for a while.

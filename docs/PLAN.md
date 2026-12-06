@@ -98,6 +98,15 @@ Part 2:
 - [x] Chat in the admin panel: chat picker with unread marks, live messages, send, pin, delete, slow mode, archive.
 - [ ] Try it in game: the text box takes focus from Star Citizen and gives it back, and Shift+Enter does not also open the game's own chat.
 
+Part 3 (requested after part 2):
+
+- [x] Chat rules per chat for its admins: members may write or only read, members may post pictures, largest picture (1 MB default, 8 MB cap), clear all pictures or all messages; all in the panel and `fleetcomms chat rules / clear`.
+- [x] Pictures in chat (PNG, JPEG, GIF, WebP sniffed from their bytes; no SVG), stored with their message, served with `nosniff` and a sandbox CSP; shown in the panel, as a marker in the overlay and terminal.
+- [x] Retention and overlay chat time in the panel ("This PC" saves `chat.overlay_secs`).
+- [x] Per-channel rule: push-to-talk only (default) or voice activation allowed; members' own voice activation with a threshold and a level test (`fleetcomms voice-activation`), measured with cpal next to the voice engine.
+- [x] Away status, shown in the overlay, panel and roster.
+- [ ] Try voice activation in game: threshold, hold time and that the meter shares the microphone with the voice engine.
+
 ### Step 7: Encryption, signing, updates
 
 - LiveKit end-to-end encryption, first with a per-room key, then MLS (`openmls`) groups per voice and chat group so keys rotate when members leave.

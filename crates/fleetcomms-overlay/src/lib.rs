@@ -108,6 +108,8 @@ pub struct Row {
     pub name: String,
     pub speaking: bool,
     pub is_me: bool,
+    /// Set themselves away: drawn dimmed with "away".
+    pub away: bool,
 }
 
 /// A recent chat message under the roster.
@@ -443,6 +445,7 @@ mod tests {
                     name: format!("Pilot {i}"),
                     speaking: false,
                     is_me: i == 0,
+                    away: false,
                 })
                 .collect(),
             chat: vec![],

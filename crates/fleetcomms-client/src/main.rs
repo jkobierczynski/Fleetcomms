@@ -134,6 +134,28 @@ enum Cmd {
         #[arg(long)]
         command_net: Option<String>,
     },
+    /// Voice activation instead of push-to-talk, where the channel allows it:
+    /// `voice-activation on --threshold -45`, `voice-activation --test` shows
+    /// your microphone level so you can pick the threshold.
+    VoiceActivation {
+        state: Option<chat::OnOff>,
+        /// Speech louder than this opens the mic, in dB (-96 silent to 0 loudest).
+        #[arg(long, allow_hyphen_values = true)]
+        threshold: Option<f32>,
+        /// Show the microphone level for 15 seconds.
+        #[arg(long)]
+        test: bool,
+    },
+    /// Set yourself away (or `away off` to be back). Others see it in the
+    /// overlay and the panel. In voice, press a in the terminal.
+    Away { state: Option<chat::OnOff> },
+    /// Channel rules (people who run the channel): `channel-settings "Op Night"
+    /// --voice-activation on` allows voice activation; off means push-to-talk only.
+    ChannelSettings {
+        channel: String,
+        #[arg(long)]
+        voice_activation: Option<chat::OnOff>,
+    },
     /// Chat: list rooms, read, send, follow, direct messages, ad-hoc groups.
     Chat {
         #[command(subcommand)]
@@ -383,6 +405,52 @@ async fn main() -> Result<()> {
                 }
             }
         }
+        Cmd::VoiceActivation {
+            state,
+            threshold,
+            test,
+        } => voice_activation(state, threshold, test).await?,
+        Cmd::Away { state } => {
+            let mut api = api::Api::resume().await?;
+            let away = state.is_none_or(|s| s == chat::OnOff::On);
+            api.set_away(away).await?;
+            println!(
+                "{}",
+                if away {
+                    "You are away. `fleetcomms away off` when you are back."
+                } else {
+                    "You are back."
+                }
+            );
+        }
+        Cmd::ChannelSettings {
+            channel,
+            voice_activation,
+        } => {
+            let mut api = api::Api::resume().await?;
+            let ch = admin::find_channel(&mut api, &channel).await?;
+            let ch = match voice_activation {
+                Some(v) => {
+                    api.update_channel(
+                        &ch.id,
+                        &fleetcomms_proto::UpdateChannelRequest {
+                            voice_activation: Some(v == chat::OnOff::On),
+                        },
+                    )
+                    .await?
+                }
+                None => ch,
+            };
+            println!(
+                "{}: {}",
+                ch.name,
+                if ch.voice_activation {
+                    "voice activation allowed"
+                } else {
+                    "push-to-talk only"
+                }
+            );
+        }
         Cmd::Chat { cmd } => {
             let cmd = cmd.unwrap_or(chat::ChatCmd::Rooms { archived: false });
             // Hotkey, canned messages and speech are settings on this PC.
@@ -506,6 +574,62 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+async fn voice_activation(
+    state: Option<chat::OnOff>,
+    threshold: Option<f32>,
+    test: bool,
+) -> Result<()> {
+    let mut cfg = config::Config::load()?;
+    if let Some(s) = state {
+        cfg.voice.activation = s == chat::OnOff::On;
+    }
+    if let Some(t) = threshold {
+        if !(-90.0..=0.0).contains(&t) {
+            bail!("the threshold is between -90 and 0 dB");
+        }
+        cfg.voice.threshold_db = t;
+    }
+    cfg.save()?;
+    println!(
+        "Voice activation {} (threshold {:.0} dB). Channels allow it or require push-to-talk;          push-to-talk always works too.",
+        if cfg.voice.activation { "on" } else { "off" },
+        cfg.voice.threshold_db
+    );
+    if test {
+        let threshold = cfg.voice.threshold_db;
+        println!("Speak normally, then stay quiet. Showing your level for 15 seconds...");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<f32>();
+        let meter = fleetcomms_input::mic_levels(move |db| {
+            let _ = tx.send(db);
+        })?;
+        let end = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+        let mut tick = tokio::time::interval(std::time::Duration::from_millis(200));
+        let mut peak = fleetcomms_input::FLOOR_DB;
+        loop {
+            tokio::select! {
+                Some(db) = rx.recv() => peak = peak.max(db),
+                _ = tick.tick() => {
+                    let bar = ((peak + 70.0).clamp(0.0, 70.0) / 2.0) as usize;
+                    let mark = ((threshold + 70.0).clamp(0.0, 70.0) / 2.0) as usize;
+                    let line: String = (0..36)
+                        .map(|i| if i == mark { '|' } else if i < bar { '#' } else { ' ' })
+                        .collect();
+                    println!("{peak:>6.1} dB [{line}] {}", if peak >= threshold { "talk" } else { "" });
+                    peak = fleetcomms_input::FLOOR_DB;
+                    if tokio::time::Instant::now() >= end {
+                        break;
+                    }
+                }
+            }
+        }
+        drop(meter);
+        println!(
+            "| marks the threshold. Pick one between your quiet level and your speaking level:              `fleetcomms voice-activation --threshold -40`."
+        );
+    }
+    Ok(())
+}
+
 /// Show the overlay with sample names for a few seconds.
 async fn preview(opts: fleetcomms_overlay::Options) -> Result<()> {
     let ov = fleetcomms_overlay::Overlay::start(opts)?;
@@ -513,6 +637,7 @@ async fn preview(opts: fleetcomms_overlay::Options) -> Result<()> {
         name: name.into(),
         speaking,
         is_me,
+        away: false,
     };
     ov.show(fleetcomms_overlay::View {
         chat: vec![fleetcomms_overlay::ChatLine {
