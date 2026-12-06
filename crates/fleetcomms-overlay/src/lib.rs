@@ -8,10 +8,18 @@
 //! `UpdateLayeredWindow`. It sits beside the game and never touches the game
 //! process. The game must run in borderless windowed mode: no window can be
 //! drawn over exclusive fullscreen.
+//!
+//! For typing a chat message the overlay briefly becomes a normal window:
+//! [`Overlay::type_chat`] drops `WS_EX_TRANSPARENT`, takes focus and shows a
+//! text box. Enter sends, Esc cancels; either way focus goes back to the game
+//! and the overlay is click-through again. [`Speaker`] reads chat aloud with
+//! the Windows speech voices (SAPI).
 
 use anyhow::{Result, bail};
 use std::str::FromStr;
 
+#[cfg(windows)]
+mod speech;
 #[cfg(windows)]
 mod windows;
 
@@ -151,6 +159,134 @@ fn shorten(s: &str, max: usize) -> String {
     }
 }
 
+/// The longest message the overlay text box takes (the server allows more;
+/// longer texts belong in the terminal or the panel).
+pub const MAX_TYPED: usize = 400;
+
+/// Where a typed message can go: one entry per chat, e.g. "GRP Wing Alpha".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Prompt {
+    pub targets: Vec<String>,
+    /// The target selected when the box opens.
+    pub selected: usize,
+}
+
+/// A message typed in the overlay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Typed {
+    /// Index into [`Prompt::targets`].
+    pub target: usize,
+    pub text: String,
+}
+
+/// A key in the text box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypingKey {
+    Char(char),
+    Backspace,
+    /// Next chat; with Shift the previous one.
+    Tab {
+        back: bool,
+    },
+    Enter,
+    Escape,
+}
+
+/// How a typing session ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TypingDone {
+    Send(Typed),
+    Cancel,
+}
+
+/// The text box's state while typing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Typing {
+    pub prompt: Prompt,
+    pub text: String,
+}
+
+impl Typing {
+    pub fn new(mut prompt: Prompt) -> Self {
+        if prompt.selected >= prompt.targets.len() {
+            prompt.selected = 0;
+        }
+        Self {
+            prompt,
+            text: String::new(),
+        }
+    }
+
+    /// Apply a key; returns how typing ended, if it did.
+    pub fn key(&mut self, k: TypingKey) -> Option<TypingDone> {
+        match k {
+            TypingKey::Char(c) => {
+                if !c.is_control() && self.text.chars().count() < MAX_TYPED {
+                    self.text.push(c);
+                }
+                None
+            }
+            TypingKey::Backspace => {
+                self.text.pop();
+                None
+            }
+            TypingKey::Tab { back } => {
+                let n = self.prompt.targets.len();
+                if n > 0 {
+                    self.prompt.selected = if back {
+                        (self.prompt.selected + n - 1) % n
+                    } else {
+                        (self.prompt.selected + 1) % n
+                    };
+                }
+                None
+            }
+            TypingKey::Escape => Some(TypingDone::Cancel),
+            TypingKey::Enter => {
+                let text = self.text.trim();
+                if text.is_empty() || self.prompt.targets.is_empty() {
+                    Some(TypingDone::Cancel)
+                } else {
+                    Some(TypingDone::Send(Typed {
+                        target: self.prompt.selected,
+                        text: text.to_string(),
+                    }))
+                }
+            }
+        }
+    }
+
+    /// The text box line: "To GRP Wing Alpha: hello_" with the start cut off
+    /// when the text is long, so the caret end stays visible.
+    pub fn line(&self) -> String {
+        let to = self
+            .prompt
+            .targets
+            .get(self.prompt.selected)
+            .map(String::as_str)
+            .unwrap_or("nowhere");
+        let head = format!("{}: ", shorten(to, 18));
+        let room = 44usize.saturating_sub(head.chars().count() + 1);
+        let n = self.text.chars().count();
+        let tail: String = if n > room {
+            let t: String = self.text.chars().skip(n - room + 1).collect();
+            format!("…{t}")
+        } else {
+            self.text.clone()
+        };
+        format!("{head}{tail}_")
+    }
+
+    /// The help line under the text box.
+    pub fn hint(&self) -> &'static str {
+        if self.prompt.targets.len() > 1 {
+            "Enter send · Esc cancel · Tab other chat"
+        } else {
+            "Enter send · Esc cancel"
+        }
+    }
+}
+
 /// The most rows drawn; the rest are summarised as "+N more".
 pub const MAX_ROWS: usize = 14;
 
@@ -164,6 +300,8 @@ pub(crate) mod metrics {
     /// Space between the roster and the chat lines.
     pub const GAP: f32 = 6.0;
     pub const CHAT_ROW: f32 = 18.0;
+    /// The text box while typing.
+    pub const TYPE_ROW: f32 = 24.0;
 }
 
 /// Lines to draw: the visible rows and, if some were cut, how many.
@@ -175,8 +313,9 @@ pub fn visible_rows(view: &View) -> (&[Row], usize) {
     }
 }
 
-/// Window size for a view at the given scale (1.0 = 96 DPI).
-pub fn size_for(view: &View, scale: f32) -> (i32, i32) {
+/// Window size for a view at the given scale (1.0 = 96 DPI), with room for
+/// the text box while typing.
+pub fn size_for(view: &View, typing: bool, scale: f32) -> (i32, i32) {
     let (rows, more) = visible_rows(view);
     let lines = rows.len().max(1) + usize::from(more > 0);
     let chat = chat_lines(view).len();
@@ -185,7 +324,12 @@ pub fn size_for(view: &View, scale: f32) -> (i32, i32) {
     } else {
         0.0
     };
-    let h = metrics::PAD * 2.0 + metrics::HEADER + metrics::ROW * lines as f32 + chat_h;
+    let typing_h = if typing {
+        metrics::GAP + metrics::TYPE_ROW + metrics::CHAT_ROW
+    } else {
+        0.0
+    };
+    let h = metrics::PAD * 2.0 + metrics::HEADER + metrics::ROW * lines as f32 + chat_h + typing_h;
     (
         (metrics::WIDTH * scale).ceil() as i32,
         (h * scale).ceil() as i32,
@@ -240,6 +384,51 @@ impl Overlay {
         #[cfg(not(windows))]
         let _ = view;
     }
+
+    /// Make the overlay interactive and let the player type a chat message.
+    /// `done` runs on the overlay thread once they press Enter or Esc, or
+    /// switch away; focus then returns to the window that had it (the game).
+    /// A second call while the box is open is ignored.
+    pub fn type_chat(&self, prompt: Prompt, done: impl FnOnce(TypingDone) + Send + 'static) {
+        #[cfg(windows)]
+        self.inner.type_chat(prompt, Box::new(done));
+        #[cfg(not(windows))]
+        {
+            let _ = prompt;
+            done(TypingDone::Cancel);
+        }
+    }
+}
+
+/// Reads chat aloud with the Windows speech voices. Speaking happens on its
+/// own thread; messages queue up and are spoken in order.
+pub struct Speaker {
+    #[cfg(windows)]
+    inner: speech::Speaker,
+}
+
+impl Speaker {
+    /// `rate` from -10 (slow) to 10 (fast), `volume` 0 to 100.
+    pub fn start(rate: i32, volume: u16) -> Result<Speaker> {
+        #[cfg(windows)]
+        {
+            Ok(Speaker {
+                inner: speech::Speaker::start(rate.clamp(-10, 10), volume.min(100))?,
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (rate, volume);
+            bail!("text-to-speech needs Windows")
+        }
+    }
+
+    pub fn say(&self, text: &str) {
+        #[cfg(windows)]
+        self.inner.say(text);
+        #[cfg(not(windows))]
+        let _ = text;
+    }
 }
 
 #[cfg(test)]
@@ -263,7 +452,7 @@ mod tests {
     #[test]
     fn chat_lines_are_short_and_newest_last() {
         let mut v = view(2);
-        let plain = size_for(&v, 1.0);
+        let plain = size_for(&v, false, 1.0);
         for i in 0..6 {
             v.chat.push(ChatLine {
                 tag: "GRP".into(),
@@ -279,11 +468,51 @@ mod tests {
                 .iter()
                 .all(|l| l.chars().count() <= 44 && l.ends_with('…'))
         );
-        let with_chat = size_for(&v, 1.0);
+        let with_chat = size_for(&v, false, 1.0);
         assert_eq!(with_chat.0, plain.0);
         assert_eq!(
             with_chat.1 - plain.1,
             (metrics::GAP + metrics::CHAT_ROW * 4.0) as i32
+        );
+    }
+
+    #[test]
+    fn typing_box() {
+        let mut t = Typing::new(Prompt {
+            targets: vec!["GRP Alpha".into(), "CMD".into(), "OP".into()],
+            selected: 9,
+        });
+        assert_eq!(t.prompt.selected, 0);
+        assert_eq!(t.key(TypingKey::Enter), Some(TypingDone::Cancel));
+        for c in "hi\u{7}  there".chars() {
+            assert_eq!(t.key(TypingKey::Char(c)), None);
+        }
+        t.key(TypingKey::Backspace);
+        assert_eq!(t.text, "hi  ther");
+        assert_eq!(t.line(), "GRP Alpha: hi  ther_");
+        t.key(TypingKey::Tab { back: true });
+        assert_eq!(t.prompt.selected, 2);
+        t.key(TypingKey::Tab { back: false });
+        t.key(TypingKey::Tab { back: false });
+        assert_eq!(
+            t.key(TypingKey::Enter),
+            Some(TypingDone::Send(Typed {
+                target: 1,
+                text: "hi  ther".into()
+            }))
+        );
+        assert_eq!(t.key(TypingKey::Escape), Some(TypingDone::Cancel));
+        for _ in 0..MAX_TYPED + 10 {
+            t.key(TypingKey::Char('x'));
+        }
+        assert_eq!(t.text.chars().count(), MAX_TYPED);
+        let line = t.line();
+        assert!(line.starts_with("CMD: …x") && line.ends_with("x_"));
+        assert_eq!(line.chars().count(), 44);
+        let v = view(2);
+        assert_eq!(
+            size_for(&v, true, 1.0).1 - size_for(&v, false, 1.0).1,
+            (metrics::GAP + metrics::TYPE_ROW + metrics::CHAT_ROW) as i32
         );
     }
 
@@ -321,9 +550,9 @@ mod tests {
 
     #[test]
     fn size_and_position() {
-        assert_eq!(size_for(&view(2), 1.0), (240, 8 * 2 + 24 + 24 * 2));
-        assert_eq!(size_for(&view(0), 1.0), (240, 8 * 2 + 24 + 24));
-        assert_eq!(size_for(&view(2), 1.5), (360, 132));
+        assert_eq!(size_for(&view(2), false, 1.0), (240, 8 * 2 + 24 + 24 * 2));
+        assert_eq!(size_for(&view(0), false, 1.0), (240, 8 * 2 + 24 + 24));
+        assert_eq!(size_for(&view(2), false, 1.5), (360, 132));
         let work = (0, 0, 1920, 1040);
         assert_eq!(position(Corner::TopLeft, work, 240, 88, 1.0), (16, 16));
         assert_eq!(

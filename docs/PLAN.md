@@ -93,9 +93,10 @@ Part 1 (server, command line, overlay lines):
 
 Part 2:
 
-- [ ] Overlay interactive-mode hotkey for typing (Shift+Enter: remove `WS_EX_TRANSPARENT`, focus, text box; Enter sends, Esc cancels).
-- [ ] Canned HOTAS messages and optional text-to-speech for incoming chat.
-- [ ] Chat in the admin panel.
+- [x] Overlay interactive-mode hotkey for typing (Shift+Enter by default: remove `WS_EX_TRANSPARENT`, take focus, text box; Enter sends, Esc cancels, Tab picks the chat; focus returns to the game). The hotkey is read through Raw Input like push-to-talk; Shift is watched only to recognise the combination.
+- [x] Canned HOTAS messages (`fleetcomms chat canned`) and optional text-to-speech for incoming chat (`fleetcomms chat speak`, Windows SAPI voices).
+- [x] Chat in the admin panel: chat picker with unread marks, live messages, send, pin, delete, slow mode, archive.
+- [ ] Try it in game: the text box takes focus from Star Citizen and gives it back, and Shift+Enter does not also open the game's own chat.
 
 ### Step 7: Encryption, signing, updates
 

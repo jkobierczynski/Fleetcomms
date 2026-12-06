@@ -7,6 +7,7 @@ mod api;
 mod chat;
 mod config;
 mod events;
+mod hotkey;
 mod login;
 mod panel;
 mod ptt;
@@ -383,9 +384,12 @@ async fn main() -> Result<()> {
             }
         }
         Cmd::Chat { cmd } => {
-            let mut api = api::Api::resume().await?;
             let cmd = cmd.unwrap_or(chat::ChatCmd::Rooms { archived: false });
-            chat::run(&mut api, cmd).await?
+            // Hotkey, canned messages and speech are settings on this PC.
+            if let Some(cmd) = chat::settings(cmd).await? {
+                let mut api = api::Api::resume().await?;
+                chat::run(&mut api, cmd).await?
+            }
         }
         Cmd::Panel { channel } => {
             let mut api = api::Api::resume().await?;
@@ -574,14 +578,9 @@ async fn bind(net: Net, add: bool, show: bool, clear: bool) -> Result<()> {
     if !bindings.contains(&b) {
         bindings.push(b);
     }
-    // One button talks on one net.
-    for other in config::PTT_NETS.into_iter().filter(|n| *n != net) {
-        let mut theirs = cfg.bindings_for(other)?;
-        if theirs.contains(&b) {
-            theirs.retain(|x| *x != b);
-            cfg.set_bindings_for(other, &theirs);
-            println!("{} no longer talks on the {other} net.", b.describe());
-        }
+    // One button does one thing.
+    for line in cfg.release(b, Some(net))? {
+        println!("{line}");
     }
     cfg.set_bindings_for(net, &bindings);
     cfg.save()?;

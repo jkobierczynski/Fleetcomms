@@ -1,8 +1,9 @@
-//! Push-to-talk input.
+//! Push-to-talk and chat input.
 //!
 //! Two sources:
-//! - [`spawn_global`]: the bindings saved with `fleetcomms bind`, read through
-//!   Windows Raw Input and HID, so they work while Star Citizen has focus.
+//! - [`spawn_global`]: the bindings saved with `fleetcomms bind`, the chat
+//!   typing hotkey and canned-message buttons, read through Windows Raw Input
+//!   and HID, so they work while Star Citizen has focus.
 //! - [`spawn`]: the terminal. It always handles leaving (q, Esc, Ctrl+C) and,
 //!   when no global bindings are used, a terminal PTT key that only works
 //!   while the terminal has focus.
@@ -22,11 +23,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Input {
     TalkStart(Net),
     TalkStop(Net),
     Quit,
+    /// The chat hotkey was pressed: open the overlay's text box.
+    TypeChat,
+    /// A canned-message button was pressed, by index in the config.
+    Canned(usize),
+    /// The overlay's text box closed.
+    Typed(fleetcomms_overlay::TypingDone),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,53 +172,130 @@ pub fn spawn(key: Option<KeyCode>, tx: mpsc::UnboundedSender<Input>) -> Result<R
     })
 }
 
-/// Background push-to-talk from the saved bindings: talking on a net while
-/// any of its bindings is held, whichever window has focus.
+/// What the global listener watches.
+#[derive(Debug, Default)]
+pub struct Actions {
+    pub talk: Vec<(Net, fleetcomms_input::Binding)>,
+    pub hotkey: Option<crate::hotkey::Hotkey>,
+    /// Canned-message buttons, by index in the config.
+    pub canned: Vec<fleetcomms_input::Binding>,
+}
+
+impl Actions {
+    pub fn is_empty(&self) -> bool {
+        self.talk.is_empty() && self.hotkey.is_none() && self.canned.is_empty()
+    }
+}
+
+/// Background input from the saved bindings: talking on a net while any of
+/// its bindings is held, the chat hotkey and canned-message buttons,
+/// whichever window has focus.
 pub fn spawn_global(
-    bindings: Vec<(Net, fleetcomms_input::Binding)>,
+    actions: Actions,
     tx: mpsc::UnboundedSender<Input>,
 ) -> Result<fleetcomms_input::Listener> {
-    let mut nets = PerNet::new(bindings.iter().map(|(n, _)| *n).collect());
-    fleetcomms_input::listen(
-        bindings.into_iter().map(|(_, b)| b).collect(),
-        move |edge| {
-            if let Some(input) = nets.apply(edge) {
-                let _ = tx.send(input);
-            }
-        },
-    )
+    let (mut router, bindings) = Router::new(actions);
+    fleetcomms_input::listen(bindings, move |edge| {
+        if let Some(input) = router.apply(edge) {
+            let _ = tx.send(input);
+        }
+    })
 }
 
-/// Tracks which bindings are held, per net.
-struct PerNet {
-    /// The net of each binding, by index.
-    nets: Vec<Net>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Talk(Net),
+    /// Shift, Ctrl or Alt of the hotkey: only watched, never acted on.
+    Modifier,
+    Hotkey,
+    Canned(usize),
+}
+
+/// Turns edges of the watched bindings into inputs.
+struct Router {
+    /// The role of each binding, by index.
+    roles: Vec<Role>,
     held: Vec<bool>,
+    needs_modifier: bool,
 }
 
-impl PerNet {
-    fn new(nets: Vec<Net>) -> Self {
-        let held = vec![false; nets.len()];
-        Self { nets, held }
+impl Router {
+    fn new(a: Actions) -> (Self, Vec<fleetcomms_input::Binding>) {
+        let mut roles = Vec::new();
+        let mut bindings = Vec::new();
+        for (net, b) in a.talk {
+            roles.push(Role::Talk(net));
+            bindings.push(b);
+        }
+        let mut needs_modifier = false;
+        if let Some(h) = a.hotkey {
+            if let Some(m) = h.modifier {
+                needs_modifier = true;
+                for k in m.keys() {
+                    roles.push(Role::Modifier);
+                    bindings.push(k);
+                }
+            }
+            roles.push(Role::Hotkey);
+            bindings.push(h.key);
+        }
+        for (i, b) in a.canned.into_iter().enumerate() {
+            roles.push(Role::Canned(i));
+            bindings.push(b);
+        }
+        let held = vec![false; roles.len()];
+        (
+            Self {
+                roles,
+                held,
+                needs_modifier,
+            },
+            bindings,
+        )
     }
 
     fn talking(&self, net: Net) -> bool {
-        self.nets
+        self.roles
             .iter()
             .zip(&self.held)
-            .any(|(n, h)| *n == net && *h)
+            .any(|(r, h)| *r == Role::Talk(net) && *h)
+    }
+
+    fn modifier_held(&self) -> bool {
+        self.roles
+            .iter()
+            .zip(&self.held)
+            .any(|(r, h)| *r == Role::Modifier && *h)
     }
 
     fn apply(&mut self, e: fleetcomms_input::Edge) -> Option<Input> {
-        let net = *self.nets.get(e.index)?;
-        let before = self.talking(net);
-        self.held[e.index] = e.pressed;
-        let after = self.talking(net);
-        (before != after).then_some(if after {
-            Input::TalkStart(net)
-        } else {
-            Input::TalkStop(net)
-        })
+        let role = *self.roles.get(e.index)?;
+        let was = self.held[e.index];
+        match role {
+            Role::Talk(net) => {
+                let before = self.talking(net);
+                self.held[e.index] = e.pressed;
+                let after = self.talking(net);
+                (before != after).then_some(if after {
+                    Input::TalkStart(net)
+                } else {
+                    Input::TalkStop(net)
+                })
+            }
+            Role::Modifier => {
+                self.held[e.index] = e.pressed;
+                None
+            }
+            Role::Hotkey => {
+                self.held[e.index] = e.pressed;
+                (e.pressed && !was && (!self.needs_modifier || self.modifier_held()))
+                    .then_some(Input::TypeChat)
+            }
+            Role::Canned(i) => {
+                self.held[e.index] = e.pressed;
+                (e.pressed && !was).then_some(Input::Canned(i))
+            }
+        }
     }
 }
 
@@ -242,8 +326,16 @@ mod tests {
 
     #[test]
     fn nets_have_separate_buttons() {
-        use fleetcomms_input::Edge;
-        let mut p = PerNet::new(vec![Net::Primary, Net::Primary, Net::Command]);
+        use fleetcomms_input::{Binding, Edge};
+        let (mut p, bindings) = Router::new(Actions {
+            talk: vec![
+                (Net::Primary, Binding::Key(0x14)),
+                (Net::Primary, Binding::Mouse(4)),
+                (Net::Command, Binding::Mouse(5)),
+            ],
+            ..Default::default()
+        });
+        assert_eq!(bindings.len(), 3);
         let e = |index, pressed| Edge { index, pressed };
         assert_eq!(p.apply(e(0, true)), Some(Input::TalkStart(Net::Primary)));
         assert_eq!(p.apply(e(1, true)), None);
@@ -252,5 +344,35 @@ mod tests {
         assert_eq!(p.apply(e(1, false)), Some(Input::TalkStop(Net::Primary)));
         assert_eq!(p.apply(e(2, false)), Some(Input::TalkStop(Net::Command)));
         assert_eq!(p.apply(e(9, true)), None);
+    }
+
+    #[test]
+    fn hotkey_needs_its_modifier_and_canned_fire_once() {
+        use fleetcomms_input::{Binding, Edge};
+        let (mut p, bindings) = Router::new(Actions {
+            talk: vec![(Net::Primary, Binding::Key(0xA3))],
+            hotkey: Some("shift+enter".parse().unwrap()),
+            canned: vec![Binding::Hid {
+                vid: 1,
+                pid: 2,
+                button: 3,
+            }],
+        });
+        // PTT, left and right Shift, Enter, the canned button.
+        assert_eq!(bindings.len(), 5);
+        assert_eq!(bindings[3], Binding::Key(0x0D));
+        let e = |index, pressed| Edge { index, pressed };
+        assert_eq!(p.apply(e(3, true)), None, "Enter alone");
+        assert_eq!(p.apply(e(3, false)), None);
+        assert_eq!(p.apply(e(2, true)), None, "right Shift");
+        assert_eq!(p.apply(e(3, true)), Some(Input::TypeChat));
+        assert_eq!(p.apply(e(3, true)), None, "repeat");
+        assert_eq!(p.apply(e(3, false)), None);
+        assert_eq!(p.apply(e(2, false)), None);
+        assert_eq!(p.apply(e(3, true)), None, "Shift released");
+        assert_eq!(p.apply(e(4, true)), Some(Input::Canned(0)));
+        assert_eq!(p.apply(e(4, true)), None);
+        assert_eq!(p.apply(e(4, false)), None);
+        assert_eq!(p.apply(e(0, true)), Some(Input::TalkStart(Net::Primary)));
     }
 }

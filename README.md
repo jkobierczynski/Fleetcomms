@@ -104,7 +104,15 @@ fleetcomms chat new Wingmen Ann Ben                     # ad-hoc group; also add
 fleetcomms chat tail                                     # follow everything live
 ```
 
-While you are in voice, messages from that channel's chats, your direct messages, ad-hoc groups and the org chats print in the terminal and show under the overlay's roster for 10 seconds. Admins of a chat (Org admins; Fleet command for their channels; group leads for their group chat; the creator of an ad-hoc group) can `chat pin`, `chat delete`, `chat slow`, `chat mute`, `chat retention` and `chat archive`. Typing in-game from the overlay, canned HOTAS messages and text-to-speech come next.
+While you are in voice, messages from that channel's chats, your direct messages, ad-hoc groups and the org chats print in the terminal and show under the overlay's roster for 10 seconds. Admins of a chat (Org admins; Fleet command for their channels; group leads for their group chat; the creator of an ad-hoc group) can `chat pin`, `chat delete`, `chat slow`, `chat mute`, `chat retention` and `chat archive`.
+
+In game (while in voice, with the overlay on):
+
+- **Type:** press **Shift+Enter**. The overlay takes focus and shows a text box. Enter sends, Esc cancels, Tab switches chat (your group, command, channel, chats that wrote to you lately, org). It starts on the chat that last wrote to you within two minutes, so replying is Shift+Enter, type, Enter. Focus then goes back to the game. Change the key with `fleetcomms chat hotkey ctrl+t`, `chat hotkey --press` (a joystick button works too) or `chat hotkey off`.
+- **Canned messages:** `fleetcomms chat canned add RTB --to group` and press a joystick button; that button then posts "RTB" to your group chat. `--to` is group, command, channel or org. `chat canned` lists them, `chat canned remove 2` removes one. A button does one thing: binding it here takes it off push-to-talk and the other way around.
+- **Read aloud:** `fleetcomms chat speak on` reads incoming chat with the Windows voice ("Ann, group: form up on me"). `--rate -10..10` and `--volume 0..100` tune it; your own messages are not read.
+
+The admin panel (`fleetcomms panel`) has the chat on the right: pick a chat, read and write, right-click a message to pin or delete it, and set slow mode or archive the chats you run.
 
 Messages are stored in plain text on the org server for now; end-to-end encryption arrives with step 7.
 

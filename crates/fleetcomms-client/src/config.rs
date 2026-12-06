@@ -1,4 +1,5 @@
-//! Client settings that are not secret: push-to-talk bindings and the overlay.
+//! Client settings that are not secret: push-to-talk bindings, the overlay
+//! and in-game chat (typing hotkey, canned messages, text-to-speech).
 //! Stored as `client.toml` next to the session files.
 
 use anyhow::{Context, Result};
@@ -12,6 +13,114 @@ pub struct Config {
     pub ptt: Ptt,
     #[serde(default)]
     pub overlay: OverlaySettings,
+    #[serde(default)]
+    pub chat: ChatSettings,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ChatSettings {
+    /// Opens the overlay's text box while in voice, e.g. "shift+key:0x0d"
+    /// (Shift+Enter, the default), "key:0x77" or a joystick button. Empty
+    /// turns it off.
+    #[serde(default = "default_hotkey")]
+    pub hotkey: String,
+    /// Read incoming chat aloud while in voice.
+    #[serde(default)]
+    pub speak: bool,
+    /// -10 (slow) to 10 (fast).
+    #[serde(default)]
+    pub speak_rate: i32,
+    /// 0 to 100.
+    #[serde(default = "default_volume")]
+    pub speak_volume: u16,
+    /// Buttons that post a fixed message.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub canned: Vec<Canned>,
+}
+
+pub fn default_hotkey() -> String {
+    "shift+key:0x0d".into()
+}
+
+fn default_volume() -> u16 {
+    80
+}
+
+impl Default for ChatSettings {
+    fn default() -> Self {
+        Self {
+            hotkey: default_hotkey(),
+            speak: false,
+            speak_rate: 0,
+            speak_volume: default_volume(),
+            canned: Vec::new(),
+        }
+    }
+}
+
+/// A button that posts a fixed message, e.g. "RTB" to the group chat.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Canned {
+    pub binding: String,
+    pub text: String,
+    /// group, command, channel or org.
+    #[serde(default = "default_to")]
+    pub to: CannedTo,
+}
+
+fn default_to() -> CannedTo {
+    CannedTo::Group
+}
+
+/// Which chat a canned message goes to, relative to the channel you are in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum CannedTo {
+    /// Your group's chat.
+    Group,
+    /// The channel's command chat (group leads and Fleet command).
+    Command,
+    /// The whole channel's chat.
+    Channel,
+    /// The org chat.
+    Org,
+}
+
+impl CannedTo {
+    pub fn tag(self) -> &'static str {
+        match self {
+            CannedTo::Group => "group",
+            CannedTo::Command => "command",
+            CannedTo::Channel => "channel",
+            CannedTo::Org => "org",
+        }
+    }
+}
+
+impl ChatSettings {
+    /// The typing hotkey, or `None` when it is off.
+    pub fn hotkey(&self) -> Result<Option<crate::hotkey::Hotkey>> {
+        let h = self.hotkey.trim();
+        if h.is_empty() || h.eq_ignore_ascii_case("off") {
+            return Ok(None);
+        }
+        Ok(Some(h.parse().with_context(|| {
+            format!("bad chat hotkey in client.toml: `{h}`")
+        })?))
+    }
+
+    /// The canned messages with their parsed bindings.
+    pub fn canned(&self) -> Result<Vec<(Binding, Canned)>> {
+        self.canned
+            .iter()
+            .map(|c| {
+                let b: Binding = c.binding.parse().with_context(|| {
+                    format!("bad canned message binding in client.toml: `{}`", c.binding)
+                })?;
+                Ok((b, c.clone()))
+            })
+            .collect()
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -181,6 +290,38 @@ impl Config {
     pub fn set_bindings_for(&mut self, net: Net, bindings: &[Binding]) {
         *self.ptt.list_mut(net) = bindings.iter().map(ToString::to_string).collect();
     }
+
+    /// Free a button for a new use: take it off every push-to-talk net
+    /// (except `keep`) and canned message. Returns what it did, for people.
+    pub fn release(&mut self, b: Binding, keep: Option<Net>) -> Result<Vec<String>> {
+        let mut said = Vec::new();
+        for net in PTT_NETS.into_iter().filter(|n| Some(*n) != keep) {
+            let mut theirs = self.bindings_for(net)?;
+            if theirs.contains(&b) {
+                theirs.retain(|x| *x != b);
+                self.set_bindings_for(net, &theirs);
+                said.push(format!(
+                    "{} no longer talks on the {net} net.",
+                    b.describe()
+                ));
+            }
+        }
+        let before = self.chat.canned.len();
+        let mut dropped = Vec::new();
+        self.chat.canned.retain(|c| {
+            let same = c.binding.parse::<Binding>().is_ok_and(|x| x == b);
+            if same {
+                dropped.push(c.text.clone());
+            }
+            !same
+        });
+        if self.chat.canned.len() != before {
+            for t in dropped {
+                said.push(format!("{} no longer sends \"{t}\".", b.describe()));
+            }
+        }
+        Ok(said)
+    }
 }
 
 #[cfg(test)]
@@ -233,5 +374,32 @@ mod tests {
         assert!(half.overlay.options().is_err());
         let faint: Config = toml::from_str("[overlay]\nopacity = 0.05").unwrap();
         assert!(faint.overlay.options().is_err());
+    }
+
+    #[test]
+    fn chat_settings() {
+        let empty: Config = toml::from_str("").unwrap();
+        let h = empty.chat.hotkey().unwrap().unwrap();
+        assert_eq!(h.to_string(), "shift+key:0x0d");
+        assert!(!empty.chat.speak);
+        let off: Config = toml::from_str("[chat]\nhotkey = \"off\"").unwrap();
+        assert!(off.chat.hotkey().unwrap().is_none());
+        let mut c: Config = toml::from_str(
+            "[chat]\nspeak = true\n[[chat.canned]]\nbinding = \"hid:3344:0194:12\"\ntext = \"RTB\"\n\
+             [[chat.canned]]\nbinding = \"key:0x77\"\ntext = \"Need medical\"\nto = \"channel\"",
+        )
+        .unwrap();
+        let canned = c.chat.canned().unwrap();
+        assert_eq!(canned.len(), 2);
+        assert_eq!(canned[0].1.to, CannedTo::Group);
+        assert_eq!(canned[1].1.to, CannedTo::Channel);
+        c.set_bindings_for(Net::Command, &[Binding::Key(0x77)]);
+        let said = c.release(Binding::Key(0x77), None).unwrap();
+        assert_eq!(said.len(), 2);
+        assert!(c.bindings_for(Net::Command).unwrap().is_empty());
+        assert_eq!(c.chat.canned.len(), 1);
+        let back: Config = toml::from_str(&toml::to_string_pretty(&c).unwrap()).unwrap();
+        assert_eq!(back.chat.canned, c.chat.canned);
+        assert!(back.chat.speak);
     }
 }

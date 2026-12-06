@@ -75,6 +75,7 @@ struct Session {
     url: String,
     channel_name: String,
     me: String,
+    me_id: String,
     audio: PlatformAudio,
     /// By room name.
     rooms: BTreeMap<String, Joined>,
@@ -84,6 +85,10 @@ struct Session {
     held: HashSet<Net>,
     /// Recent chat lines for the overlay, with when they arrived.
     chat: Vec<(tokio::time::Instant, fleetcomms_overlay::ChatLine)>,
+    /// Chats others wrote in lately, newest first: the overlay's text box
+    /// offers them and starts on the newest.
+    recent: Vec<String>,
+    recent_at: Option<tokio::time::Instant>,
 }
 
 /// How long a chat line stays in the overlay.
@@ -91,10 +96,90 @@ const CHAT_FADE: Duration = Duration::from_secs(10);
 
 /// Whether a chat room belongs on screen while in this channel: the
 /// channel's own chats, direct messages, ad-hoc groups and org-wide ones.
-fn chat_relevant(room: &ChatRoom, channel_id: &str) -> bool {
+pub(crate) fn chat_relevant(room: &ChatRoom, channel_id: &str) -> bool {
     match room.channel_id.as_deref() {
         Some(ch) => ch == channel_id,
         None => true,
+    }
+}
+
+/// How long the overlay's text box starts on the chat that last spoke.
+const REPLY_WINDOW: Duration = Duration::from_secs(120);
+
+/// The chats the overlay's text box offers, as (room id, label), and which
+/// to start on: your group, the command and channel chats, chats others
+/// wrote in lately, then the org chat. Only chats you may post in.
+fn typing_targets(
+    names: &Names,
+    channel_id: &str,
+    my_group: Option<&str>,
+    recent: &[String],
+    reply: bool,
+) -> (Vec<(String, String)>, usize) {
+    let postable = |r: &&ChatRoom| r.access.post && !r.archived && chat_relevant(r, channel_id);
+    let mine = my_group.map(|g| format!("g_{g}"));
+    let rank = |r: &ChatRoom| -> Option<usize> {
+        match r.kind {
+            ChatKind::Group if Some(&r.id) == mine.as_ref() => Some(0),
+            ChatKind::Command => Some(1),
+            ChatKind::Channel => Some(2),
+            ChatKind::Org => Some(4),
+            _ => None,
+        }
+    };
+    let mut fixed: Vec<(usize, &ChatRoom)> = names
+        .rooms()
+        .filter(postable)
+        .filter_map(|r| rank(r).map(|k| (k, r)))
+        .collect();
+    fixed.sort_by_key(|(k, _)| *k);
+    let mut out: Vec<&ChatRoom> = fixed
+        .iter()
+        .filter(|(k, _)| *k < 4)
+        .map(|(_, r)| *r)
+        .collect();
+    for id in recent {
+        if let Some(r) = names.get(id).filter(postable)
+            && !out.iter().any(|o| o.id == r.id)
+        {
+            out.push(r);
+        }
+    }
+    out.extend(fixed.iter().filter(|(k, _)| *k >= 4).map(|(_, r)| *r));
+    out.dedup_by(|a, b| a.id == b.id);
+    let selected = if reply {
+        recent
+            .first()
+            .and_then(|id| out.iter().position(|r| &r.id == id))
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let targets = out
+        .into_iter()
+        .map(|r| {
+            let label = match r.kind {
+                ChatKind::Group => format!("GRP {}", chat_tag(r)),
+                ChatKind::Direct => format!("DM {}", r.name),
+                ChatKind::Adhoc => format!("ADH {}", chat_tag(r)),
+                _ => chat_tag(r),
+            };
+            (r.id.clone(), label)
+        })
+        .collect();
+    (targets, selected)
+}
+
+/// How a chat is named when read aloud.
+fn spoken_room(room: &ChatRoom) -> String {
+    match room.kind {
+        ChatKind::Announcements => "announcement".into(),
+        ChatKind::Org => "org chat".into(),
+        ChatKind::Channel => "op chat".into(),
+        ChatKind::Command => "command".into(),
+        ChatKind::Group => "group".into(),
+        ChatKind::Adhoc => room.name.clone(),
+        ChatKind::Direct => "direct".into(),
     }
 }
 
@@ -318,6 +403,31 @@ impl Session {
         }
     }
 
+    /// A line from Fleetcomms itself in the overlay's chat area.
+    fn note(&mut self, text: String) {
+        self.chat.push((
+            tokio::time::Instant::now(),
+            fleetcomms_overlay::ChatLine {
+                tag: "!".into(),
+                from: "Fleetcomms".into(),
+                text,
+            },
+        ));
+        let extra = self
+            .chat
+            .len()
+            .saturating_sub(fleetcomms_overlay::MAX_CHAT_LINES);
+        self.chat.drain(..extra);
+    }
+
+    /// The group you are in, if any.
+    fn my_group(&self) -> Option<&str> {
+        self.rooms
+            .values()
+            .find(|j| j.grant.net == Net::Primary)
+            .map(|j| j.grant.id.as_str())
+    }
+
     async fn close(&mut self) {
         for (_, j) in std::mem::take(&mut self.rooms) {
             let _ = j.room.close().await;
@@ -348,11 +458,13 @@ async fn fetch_plan(api: &mut Api, req: &mut VoicePlanRequest) -> Result<VoicePl
     }
 }
 
-/// Print a chat message and put it in the overlay, if it belongs to this channel.
+/// Print a chat message, put it in the overlay and read it aloud, if it
+/// belongs to this channel.
 async fn show_chat(
     api: &mut Api,
     names: &mut Option<Names>,
     session: &mut Session,
+    speaker: Option<&fleetcomms_overlay::Speaker>,
     channel_id: &str,
     message: ChatMessage,
 ) {
@@ -369,6 +481,20 @@ async fn show_chat(
         return;
     }
     say!("{}", crate::chat::line(&crate::chat::tag(room), &message));
+    if message.author_id != session.me_id {
+        session.recent.retain(|id| *id != room.id);
+        session.recent.insert(0, room.id.clone());
+        session.recent.truncate(5);
+        session.recent_at = Some(tokio::time::Instant::now());
+        if let Some(sp) = speaker {
+            sp.say(&format!(
+                "{}, {}: {}",
+                message.author_name,
+                spoken_room(room),
+                message.body
+            ));
+        }
+    }
     session.chat.push((
         tokio::time::Instant::now(),
         fleetcomms_overlay::ChatLine {
@@ -382,6 +508,16 @@ async fn show_chat(
         .len()
         .saturating_sub(fleetcomms_overlay::MAX_CHAT_LINES);
     session.chat.drain(..extra);
+}
+
+/// Post a message typed in the overlay or sent by a button. It shows up
+/// through the live updates like everyone else's; failures show in the
+/// overlay and the terminal.
+async fn post(api: &mut Api, session: &mut Session, room: &str, text: &str) {
+    if let Err(e) = api.chat_post(room, text).await {
+        say!("Chat message not sent: {e:#}");
+        session.note(format!("not sent: {e}"));
+    }
 }
 
 pub async fn join(api: &mut Api, opts: JoinOptions) -> Result<()> {
@@ -422,12 +558,15 @@ pub async fn join(api: &mut Api, opts: JoinOptions) -> Result<()> {
         url: plan.url.clone(),
         channel_name: opts.channel_name.clone(),
         me: me.display_name.clone(),
+        me_id: me.id.clone(),
         audio,
         rooms: BTreeMap::new(),
         serial: 0,
         room_tx,
         held: HashSet::new(),
         chat: Vec::new(),
+        recent: Vec::new(),
+        recent_at: None,
     };
     // Chat room names, to label incoming messages. Chat is optional here.
     let mut chat_names = Names::load(api).await.ok();
@@ -478,12 +617,44 @@ pub async fn join(api: &mut Api, opts: JoinOptions) -> Result<()> {
     };
     refresh(&session);
 
+    // Typing needs the overlay; canned messages and speech work without it.
+    let hotkey = if overlay.is_some() {
+        cfg.chat.hotkey()?
+    } else {
+        None
+    };
+    let canned = cfg.chat.canned()?;
+    let speaker = if cfg.chat.speak {
+        match fleetcomms_overlay::Speaker::start(cfg.chat.speak_rate, cfg.chat.speak_volume) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                say!("Text-to-speech unavailable: {e:#}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let (tx, mut inputs) = mpsc::unbounded_channel();
-    let listener = if global.is_empty() {
+    let actions = ptt::Actions {
+        talk: global.clone(),
+        hotkey,
+        canned: canned.iter().map(|(b, _)| *b).collect(),
+    };
+    let listener = if actions.is_empty() {
         None
     } else {
-        Some(ptt::spawn_global(global.clone(), tx.clone())?)
+        match ptt::spawn_global(actions, tx.clone()) {
+            Ok(l) => Some(l),
+            Err(e) if global.is_empty() => {
+                say!("Chat buttons unavailable: {e:#}");
+                None
+            }
+            Err(e) => return Err(e),
+        }
     };
+    let typed_tx = tx.clone();
     let reader = ptt::spawn(term_key, tx)?;
     let leave = ptt::leave_key(term_key);
     for net in crate::config::PTT_NETS {
@@ -511,7 +682,29 @@ pub async fn join(api: &mut Api, opts: JoinOptions) -> Result<()> {
             ),
         }
     }
+    if listener.is_some() {
+        if let Some(h) = hotkey {
+            say!(
+                "Press {} in game to type in chat (Enter sends, Esc cancels, Tab picks the chat).",
+                h.describe()
+            );
+        }
+        for (b, c) in &canned {
+            say!(
+                "{} sends \"{}\" to the {} chat.",
+                b.describe(),
+                c.text,
+                c.to.tag()
+            );
+        }
+    }
+    if speaker.is_some() {
+        say!("Incoming chat is read aloud.");
+    }
     say!("Press {leave} in this window to leave.");
+    let mut typing_rooms: Option<Vec<String>> = None;
+    // Shift+Enter that sends a message must not open the box again.
+    let mut typed_at: Option<tokio::time::Instant> = None;
 
     let mut replan_soon = false;
     let mut fade = tokio::time::interval(Duration::from_secs(1));
@@ -540,6 +733,71 @@ pub async fn join(api: &mut Api, opts: JoinOptions) -> Result<()> {
             input = inputs.recv() => match input {
                 Some(Input::TalkStart(net)) => { session.talk(net, true); refresh(&session); }
                 Some(Input::TalkStop(net)) => { session.talk(net, false); refresh(&session); }
+                Some(Input::TypeChat) => {
+                    let Some(ov) = &overlay else { continue };
+                    if typing_rooms.is_some()
+                        || typed_at.is_some_and(|t| t.elapsed() < Duration::from_millis(500))
+                    {
+                        continue;
+                    }
+                    if chat_names.is_none() {
+                        chat_names = Names::load(api).await.ok();
+                    }
+                    let Some(names) = &chat_names else {
+                        session.note("chat is unavailable right now".into());
+                        refresh(&session);
+                        continue;
+                    };
+                    let reply = session.recent_at.is_some_and(|t| t.elapsed() < REPLY_WINDOW);
+                    let (targets, selected) = typing_targets(
+                        names,
+                        &opts.channel_id,
+                        session.my_group(),
+                        &session.recent,
+                        reply,
+                    );
+                    if targets.is_empty() {
+                        session.note("no chat you can write in here".into());
+                        refresh(&session);
+                        continue;
+                    }
+                    let (ids, labels): (Vec<String>, Vec<String>) = targets.into_iter().unzip();
+                    typing_rooms = Some(ids);
+                    let tx = typed_tx.clone();
+                    ov.type_chat(
+                        fleetcomms_overlay::Prompt { targets: labels, selected },
+                        move |done| {
+                            let _ = tx.send(Input::Typed(done));
+                        },
+                    );
+                }
+                Some(Input::Typed(done)) => {
+                    typed_at = Some(tokio::time::Instant::now());
+                    let rooms = typing_rooms.take().unwrap_or_default();
+                    if let fleetcomms_overlay::TypingDone::Send(t) = done
+                        && let Some(room) = rooms.get(t.target)
+                    {
+                        post(api, &mut session, room, &t.text).await;
+                    }
+                    refresh(&session);
+                }
+                Some(Input::Canned(i)) => {
+                    if let Some((_, c)) = canned.get(i) {
+                        let room = match c.to {
+                            crate::config::CannedTo::Group => {
+                                session.my_group().map(|g| format!("g_{g}"))
+                            }
+                            crate::config::CannedTo::Command => Some(format!("k_{}", opts.channel_id)),
+                            crate::config::CannedTo::Channel => Some(format!("c_{}", opts.channel_id)),
+                            crate::config::CannedTo::Org => Some("org".into()),
+                        };
+                        match room {
+                            Some(room) => post(api, &mut session, &room, &c.text).await,
+                            None => session.note(format!("\"{}\" not sent: you are not in a group", c.text)),
+                        }
+                        refresh(&session);
+                    }
+                }
                 Some(Input::Quit) | None => break,
             },
             ev = room_events.recv() => {
@@ -608,7 +866,15 @@ pub async fn join(api: &mut Api, opts: JoinOptions) -> Result<()> {
                     }
                 }
                 Some(Update::Event(ServerEvent::Chat { message })) => {
-                    show_chat(api, &mut chat_names, &mut session, &opts.channel_id, message).await;
+                    show_chat(
+                        api,
+                        &mut chat_names,
+                        &mut session,
+                        speaker.as_ref(),
+                        &opts.channel_id,
+                        message,
+                    )
+                    .await;
                     refresh(&session);
                 }
                 Some(Update::Event(ServerEvent::ChatRoomsChanged)) => {
@@ -660,10 +926,87 @@ pub async fn join(api: &mut Api, opts: JoinOptions) -> Result<()> {
     drop(listener);
     drop(reader);
     drop(overlay);
+    drop(speaker);
     if let Some(t) = events_task {
         t.abort();
     }
     session.close().await;
     say!("Left {}.", opts.channel_name);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fleetcomms_proto::ChatAccess;
+
+    fn room(id: &str, kind: ChatKind, name: &str, channel: Option<&str>, post: bool) -> ChatRoom {
+        ChatRoom {
+            id: id.into(),
+            kind,
+            name: name.into(),
+            channel_id: channel.map(Into::into),
+            access: ChatAccess {
+                read: true,
+                post,
+                admin: false,
+            },
+            slow_mode_secs: 0,
+            retention_days: None,
+            archived: false,
+            last_message_id: None,
+        }
+    }
+
+    #[test]
+    fn typing_offers_own_chats_first_and_replies() {
+        let names = Names::from_rooms(vec![
+            room(
+                "announcements",
+                ChatKind::Announcements,
+                "Announcements",
+                None,
+                false,
+            ),
+            room("org", ChatKind::Org, "Org chat", None, true),
+            room("c_ch1", ChatKind::Channel, "Op Night", Some("ch1"), true),
+            room(
+                "k_ch1",
+                ChatKind::Command,
+                "Op Night command",
+                Some("ch1"),
+                true,
+            ),
+            room(
+                "g_gA",
+                ChatKind::Group,
+                "Op Night / Wing Alpha",
+                Some("ch1"),
+                true,
+            ),
+            room(
+                "g_gB",
+                ChatKind::Group,
+                "Op Night / Mining",
+                Some("ch1"),
+                true,
+            ),
+            room("c_ch2", ChatKind::Channel, "Other op", Some("ch2"), true),
+            room("d_1", ChatKind::Direct, "Ann", None, true),
+        ]);
+        let (t, sel) = typing_targets(&names, "ch1", Some("gA"), &[], false);
+        let labels: Vec<&str> = t.iter().map(|(_, l)| l.as_str()).collect();
+        assert_eq!(labels, ["GRP Wing Alpha", "CMD", "OP", "ORG"]);
+        assert_eq!(sel, 0);
+        let recent = vec!["d_1".to_string(), "g_gB".to_string(), "c_ch2".to_string()];
+        let (t, sel) = typing_targets(&names, "ch1", Some("gA"), &recent, true);
+        let labels: Vec<&str> = t.iter().map(|(_, l)| l.as_str()).collect();
+        assert_eq!(
+            labels,
+            ["GRP Wing Alpha", "CMD", "OP", "DM Ann", "GRP Mining", "ORG"]
+        );
+        assert_eq!(t[sel].0, "d_1");
+        let (_, sel) = typing_targets(&names, "ch1", None, &recent, false);
+        assert_eq!(sel, 0);
+    }
 }
