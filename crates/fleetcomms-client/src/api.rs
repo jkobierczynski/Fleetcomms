@@ -140,20 +140,125 @@ impl Api {
         unreachable!()
     }
 
+    /// Like `authed`, for calls that answer with an empty body.
+    async fn authed_empty(
+        &mut self,
+        req: impl Fn(&reqwest::Client) -> reqwest::RequestBuilder,
+    ) -> Result<()> {
+        for attempt in 0..2 {
+            let token = self.access_token.clone().context("not signed in")?;
+            let resp = req(&self.http).bearer_auth(token).send().await?;
+            if resp.status() == reqwest::StatusCode::UNAUTHORIZED && attempt == 0 {
+                self.refresh().await?;
+                continue;
+            }
+            if resp.status().is_success() {
+                return Ok(());
+            }
+            return Self::parse(resp).await;
+        }
+        unreachable!()
+    }
+
     pub async fn channels(&mut self) -> Result<Vec<Channel>> {
         let url = self.url("/channels");
         self.authed(|h| h.get(&url)).await
     }
 
-    pub async fn voice_token(
+    pub async fn voice_plan(&mut self, req: &VoicePlanRequest) -> Result<VoicePlan> {
+        let url = self.url("/voice/plan");
+        self.authed(|h| h.post(&url).json(req)).await
+    }
+
+    /// Where to open the events WebSocket, and a fresh access token for it.
+    pub async fn events_endpoint(&mut self) -> Result<(String, String)> {
+        // Any authenticated call refreshes an expired access token.
+        let _: UserInfo = {
+            let url = self.url("/me");
+            self.authed(|h| h.get(&url)).await?
+        };
+        let ws = if let Some(rest) = self.server.strip_prefix("https://") {
+            format!("wss://{rest}/events")
+        } else if let Some(rest) = self.server.strip_prefix("http://") {
+            format!("ws://{rest}/events")
+        } else {
+            bail!("unexpected server URL {}", self.server)
+        };
+        Ok((ws, self.access_token.clone().context("not signed in")?))
+    }
+
+    pub async fn roster(&mut self, channel_id: &str) -> Result<Roster> {
+        let url = self.url(&format!("/channels/{channel_id}/roster"));
+        self.authed(|h| h.get(&url)).await
+    }
+
+    pub async fn users(&mut self) -> Result<Vec<UserSummary>> {
+        let url = self.url("/users");
+        self.authed(|h| h.get(&url)).await
+    }
+
+    pub async fn assign(&mut self, channel_id: &str, user_id: &str, group_id: &str) -> Result<()> {
+        let url = self.url(&format!("/channels/{channel_id}/assign"));
+        let body = AssignRequest {
+            user_id: user_id.into(),
+            group_id: group_id.into(),
+        };
+        self.authed_empty(|h| h.post(&url).json(&body)).await
+    }
+
+    pub async fn unassign(&mut self, channel_id: &str, user_id: &str) -> Result<()> {
+        let url = self.url(&format!("/channels/{channel_id}/members/{user_id}"));
+        self.authed_empty(|h| h.delete(&url)).await
+    }
+
+    /// `what` is one of leads, commanders, mute, kick.
+    pub async fn flag(
+        &mut self,
+        channel_id: &str,
+        what: &str,
+        user_id: &str,
+        on: bool,
+    ) -> Result<()> {
+        let url = self.url(&format!("/channels/{channel_id}/{what}"));
+        let body = UserFlagRequest {
+            user_id: user_id.into(),
+            on,
+        };
+        self.authed_empty(|h| h.post(&url).json(&body)).await
+    }
+
+    pub async fn update_group(
         &mut self,
         group_id: &str,
-        listen_only: bool,
-    ) -> Result<VoiceTokenResponse> {
-        let url = self.url("/voice/token");
-        let body = VoiceTokenRequest {
-            group_id: group_id.into(),
-            listen_only,
+        req: &UpdateGroupRequest,
+    ) -> Result<Group> {
+        let url = self.url(&format!("/groups/{group_id}"));
+        self.authed(|h| h.patch(&url).json(req)).await
+    }
+
+    pub async fn delete_group(&mut self, group_id: &str) -> Result<()> {
+        let url = self.url(&format!("/groups/{group_id}"));
+        self.authed_empty(|h| h.delete(&url)).await
+    }
+
+    pub async fn templates(&mut self) -> Result<Vec<Template>> {
+        let url = self.url("/templates");
+        self.authed(|h| h.get(&url)).await
+    }
+
+    pub async fn save_template(&mut self, req: &CreateTemplateRequest) -> Result<Template> {
+        let url = self.url("/templates");
+        self.authed(|h| h.post(&url).json(req)).await
+    }
+
+    pub async fn apply_template(
+        &mut self,
+        channel_id: &str,
+        template_id: &str,
+    ) -> Result<Vec<Group>> {
+        let url = self.url(&format!("/channels/{channel_id}/apply-template"));
+        let body = ApplyTemplateRequest {
+            template_id: template_id.into(),
         };
         self.authed(|h| h.post(&url).json(&body)).await
     }
@@ -178,11 +283,13 @@ impl Api {
         channel_id: &str,
         name: &str,
         guests_may_talk: bool,
+        kind: GroupKind,
     ) -> Result<Group> {
         let url = self.url(&format!("/channels/{channel_id}/groups"));
         let body = CreateGroupRequest {
             name: name.into(),
             guests_may_talk,
+            kind,
         };
         self.authed(|h| h.post(&url).json(&body)).await
     }

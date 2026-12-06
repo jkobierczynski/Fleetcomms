@@ -64,11 +64,21 @@ launcher; steps 5 to 7 make it a real Discord replacement.
 
 ### Step 5: Groups with per-net PTT and the Fleet command admin panel
 
-- Group membership (primary group, monitored groups) stored on the server; tokens only for assigned groups.
-- Several rooms open at once: PTT 1 own group, PTT 2 command net, PTT 3 channel broadcast; monitored groups quieter and panned.
-- Server-to-client control messages to move members between groups in under a second.
-- Admin panel: create, lock, dissolve groups; drag members; appoint group leads; mute and kick; op templates.
-- Channel ownership ("channels they run") for Fleet command.
+Part 1 (server and command line):
+
+- [x] Each member has one group per channel (stored on the server); `POST /voice/plan` returns one LiveKit token per net they may be on, and nothing else. Self-join only into unlocked squad groups, and not out of a group Fleet command put you in.
+- [x] Several rooms open at once, one microphone track per room where you may talk: PTT 1 own group, PTT 2 command net (group leads and channel runners), PTT 3 broadcast room of the channel (runners talk, everyone else listens). `fleetcomms bind --net command|broadcast`. Monitored groups (`join --monitor`) are listen-only.
+- [x] Channel ownership: Org admins run every channel; an Org admin appoints Fleet command members to run a channel (`fleetcomms commander`). Discord's Group lead role makes someone a lead in whatever group they are in; runners can appoint anyone a lead.
+- [x] Runners: add, rename, lock, dissolve groups; set who may monitor and whether guests may talk; assign and move members; appoint leads; mute and kick (leads may mute and kick plain members of their own group). Op templates: save from a channel or from names, apply to a channel. All audited.
+- [x] `GET /events` WebSocket pushes plan changes, mutes and kicks; the client re-plans and moves rooms within a second. The server also pulls people out of rooms they may no longer be in and makes muted people listen-only, and the LiveKit webhook applies the same rules to anyone joining with an older grant.
+- [x] Overlay: your group's roster, plus anyone talking on another net, tagged (`CMD Ann`, `ALL Fay`, `MON Bob`).
+- [ ] Try it with several people: moves, the command net, broadcast, monitors, mute and kick.
+- [ ] Monitored groups quieter and panned: the LiveKit Rust SDK 0.12 has no per-track volume or pan yet, so monitors play at full volume for now.
+- [ ] Locking a whole channel to invited members.
+
+Part 2:
+
+- [ ] Admin panel window: groups as columns, drag members between them, buttons for lead, mute, kick, lock and templates.
 
 ### Step 6: Chat groups
 

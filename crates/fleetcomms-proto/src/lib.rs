@@ -432,25 +432,6 @@ pub fn net_access(who: Standing, net: Net, group: Option<&Group>) -> Option<Voic
     }
 }
 
-/// `POST /voice/token`: ask for a LiveKit token for one group.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct VoiceTokenRequest {
-    pub group_id: String,
-    /// Ask for listen-only even if talking would be allowed (monitoring).
-    #[serde(default)]
-    pub listen_only: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct VoiceTokenResponse {
-    /// WebSocket URL of the LiveKit server.
-    pub url: String,
-    /// LiveKit access token (JWT) scoped to one room.
-    pub token: String,
-    pub room: String,
-    pub access: VoiceAccess,
-}
-
 // ---------------------------------------------------------------------------
 // Invites
 // ---------------------------------------------------------------------------
