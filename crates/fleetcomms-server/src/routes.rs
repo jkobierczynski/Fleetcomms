@@ -976,10 +976,16 @@ async fn enforce_user(s: &AppState, channel_id: &str, user_id: &str, extra_room:
         return;
     };
     let mut rooms = plan::rooms_of(&ctx.channel);
-    rooms.extend(extra_room.map(str::to_string));
+    if let Some(r) = extra_room
+        && !rooms.iter().any(|x| x == r)
+    {
+        rooms.push(r.to_string());
+    }
     for room in rooms {
-        if let Err(e) = enforce_in_room(s, &ctx, &room, user_id).await {
-            tracing::debug!(error = %e, user_id, room, "enforce");
+        if let Err(e) = enforce_in_room(s, &ctx, &room, user_id).await
+            && !voice::is_not_in_room(&e)
+        {
+            tracing::warn!(error = %e, user_id, room, "could not apply a change in a voice room");
         }
     }
 }
@@ -992,8 +998,9 @@ async fn enforce_room(s: &AppState, channel_id: &str, room: &str) {
         for identity in s.voice.participants(&room).await.unwrap_or_default() {
             if let Ok(Some(ctx)) = Ctx::load(&s.db, &channel_id, &identity).await
                 && let Err(e) = enforce_in_room(&s, &ctx, &room, &identity).await
+                && !voice::is_not_in_room(&e)
             {
-                tracing::debug!(error = %e, identity, room, "enforce");
+                tracing::warn!(error = %e, identity, room, "could not apply a change in a voice room");
             }
         }
     });
