@@ -1,0 +1,5 @@
+# The prebuilt libwebrtc that LiveKit links on Windows uses the static C runtime
+# (/MT). Build everything the same way, or MSVC refuses to link (LNK2038).
+# This also makes fleetcomms.exe independent of the VC++ redistributable.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
