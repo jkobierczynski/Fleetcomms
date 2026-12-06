@@ -84,8 +84,7 @@ pub fn spawn(key: KeyCode, tx: mpsc::UnboundedSender<Input>) -> Result<Mode> {
     std::thread::spawn(move || {
         let _guard = RawMode { enhanced };
         let mut talking = false;
-        loop {
-            let Ok(ev) = event::read() else { break };
+        while let Ok(ev) = event::read() {
             let Event::Key(k) = ev else { continue };
             let ctrl_c =
                 k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL);

@@ -162,14 +162,13 @@ async fn resolve_group(api: &mut api::Api, input: &str) -> Result<String> {
         bail!("give a group id (gr_...) or \"Channel/Group\"");
     };
     for c in api.channels().await? {
-        if c.name.eq_ignore_ascii_case(ch.trim()) {
-            if let Some(g) = c
+        if c.name.eq_ignore_ascii_case(ch.trim())
+            && let Some(g) = c
                 .groups
                 .iter()
                 .find(|g| g.name.eq_ignore_ascii_case(gr.trim()))
-            {
-                return Ok(g.id.clone());
-            }
+        {
+            return Ok(g.id.clone());
         }
     }
     bail!("no group \"{input}\"; see `fleetcomms channels`")
