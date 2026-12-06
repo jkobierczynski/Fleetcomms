@@ -107,6 +107,15 @@ Part 3 (requested after part 2):
 - [x] Away status, shown in the overlay, panel and roster.
 - [ ] Try voice activation in game: threshold, hold time and that the meter shares the microphone with the voice engine.
 
+### The app window (after step 6, Jurgen's ask)
+
+- [x] `fleetcomms` without a command opens one window for everyone: sign-in (Discord or invite code), the channel list, the groups with Join / Move here / listen in, the voice card (who is on each net, who speaks, hold-to-talk buttons per net, leave, log), the chat, "I'm away", and Settings (push-to-talk capture per net, voice activation with a live microphone test, overlay corner/opacity/capture/preview, chat read aloud and overlay time).
+- [x] People who run the channel get the admin panel's tools in it; members see the groups read-only. Org admins make channels (with a command net and Group 1) and invite codes from the sidebar.
+- [x] Voice runs from the window (no terminal): the session reports to the window and takes its input from it.
+- [x] One session for the whole app: clones of the API client share the access token and refresh once; a refresh rejected because another Fleetcomms on the PC rotated the token picks up the saved one.
+- [x] Started by a double-click on Windows, the console window closes; from a terminal it stays.
+- [x] A visible `x` on each message for chat admins (and on your own).
+
 ### Step 7: Encryption, signing, updates
 
 - LiveKit end-to-end encryption, first with a per-room key, then MLS (`openmls`) groups per voice and chat group so keys rotate when members leave.

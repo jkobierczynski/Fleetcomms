@@ -1910,6 +1910,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

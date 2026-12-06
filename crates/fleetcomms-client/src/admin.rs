@@ -197,10 +197,7 @@ pub async fn unassign(api: &mut Api, channel: &str, user: Option<&str>) -> Resul
             find_user(api, &r, u).await?
         }
         None => {
-            let me = api
-                .user()
-                .cloned()
-                .ok_or_else(|| anyhow::anyhow!("no user"))?;
+            let me = api.user().ok_or_else(|| anyhow::anyhow!("no user"))?;
             (me.id, "You".to_string())
         }
     };

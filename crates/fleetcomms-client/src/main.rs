@@ -4,6 +4,7 @@
 
 mod admin;
 mod api;
+mod app;
 mod chat;
 mod config;
 mod events;
@@ -30,8 +31,9 @@ fn parse_net(s: &str) -> Result<Net, String> {
 #[derive(Parser)]
 #[command(name = "fleetcomms", version, about = "Fleetcomms voice client")]
 struct Cli {
+    /// Without a command, the app window opens.
     #[command(subcommand)]
-    cmd: Cmd,
+    cmd: Option<Cmd>,
 }
 
 #[derive(Subcommand)]
@@ -262,7 +264,11 @@ async fn main() -> Result<()> {
         .with_writer(std::io::stderr)
         .init();
 
-    match Cli::parse().cmd {
+    let Some(cmd) = Cli::parse().cmd else {
+        detach_console();
+        return app::run().await;
+    };
+    match cmd {
         Cmd::Login { server } => {
             let u = login::discord(&server).await?;
             print_user(&u);
@@ -274,7 +280,7 @@ async fn main() -> Result<()> {
         Cmd::Whoami => {
             let api = api::Api::resume().await?;
             println!("server: {}", api.server());
-            print_user(api.user().expect("resumed"));
+            print_user(&api.user().expect("resumed"));
         }
         Cmd::Channels => {
             let mut api = api::Api::resume().await?;
@@ -320,6 +326,7 @@ async fn main() -> Result<()> {
                     ptt_key: ptt,
                     overlay,
                 },
+                voice::Host::Terminal,
             )
             .await?;
         }
@@ -630,6 +637,23 @@ async fn voice_activation(
     Ok(())
 }
 
+/// Started by a double-click, the program got a console window of its own;
+/// the app does not need it, so close it. Started from a terminal, the
+/// terminal stays as it is (and keeps any log lines).
+fn detach_console() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
+        let mut ids = [0u32; 2];
+        // SAFETY: the buffer is valid for two process ids.
+        let n = unsafe { GetConsoleProcessList(ids.as_mut_ptr(), ids.len() as u32) };
+        if n == 1 {
+            // SAFETY: no handles to the console are held here.
+            unsafe { FreeConsole() };
+        }
+    }
+}
+
 /// Show the overlay with sample names for a few seconds.
 async fn preview(opts: fleetcomms_overlay::Options) -> Result<()> {
     let ov = fleetcomms_overlay::Overlay::start(opts)?;
@@ -670,7 +694,6 @@ async fn bind(net: Net, add: bool, show: bool, clear: bool) -> Result<()> {
         }
         return Ok(());
     }
-    let mut bindings = cfg.bindings_for(net)?;
     if clear {
         cfg.set_bindings_for(net, &[]);
         cfg.save()?;
@@ -697,6 +720,21 @@ async fn bind(net: Net, add: bool, show: bool, clear: bool) -> Result<()> {
         }
         fleetcomms_input::Captured::Pressed(b) => b,
     };
+    for line in save_binding(&mut cfg, net, b, add)? {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+/// Save a push-to-talk button for a net, replacing its others unless `add`.
+/// Returns what changed, as lines for the user.
+fn save_binding(
+    cfg: &mut config::Config,
+    net: Net,
+    b: fleetcomms_input::Binding,
+    add: bool,
+) -> Result<Vec<String>> {
+    let mut bindings = cfg.bindings_for(net)?;
     if !add {
         bindings.clear();
     }
@@ -704,14 +742,15 @@ async fn bind(net: Net, add: bool, show: bool, clear: bool) -> Result<()> {
         bindings.push(b);
     }
     // One button does one thing.
-    for line in cfg.release(b, Some(net))? {
-        println!("{line}");
-    }
+    let mut lines = cfg.release(b, Some(net))?;
     cfg.set_bindings_for(net, &bindings);
     cfg.save()?;
     let names: Vec<String> = bindings.iter().map(|b| b.describe()).collect();
-    println!("Push-to-talk on the {net} net: {}", names.join(" or "));
-    Ok(())
+    lines.push(format!(
+        "Push-to-talk on the {net} net: {}",
+        names.join(" or ")
+    ));
+    Ok(lines)
 }
 
 fn print_user(u: &fleetcomms_proto::UserInfo) {

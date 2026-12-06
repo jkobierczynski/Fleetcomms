@@ -172,16 +172,10 @@ struct Drag {
 }
 
 pub async fn run(mut api: Api, channel_id: String, channel_name: String) -> Result<()> {
-    let me = api
-        .user()
-        .cloned()
-        .ok_or_else(|| anyhow::anyhow!("no user"))?;
+    let me = api.user().ok_or_else(|| anyhow::anyhow!("no user"))?;
     // Fail early (wrong channel, no access) instead of opening an empty window.
     api.roster(&channel_id).await?;
 
-    let shared = Arc::new(Mutex::new(Shared::default()));
-    let (tx, rx) = mpsc::unbounded_channel();
-    let _ = tx.send(Cmd::Refresh);
     let runtime = tokio::runtime::Handle::current();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -190,41 +184,79 @@ pub async fn run(mut api: Api, channel_id: String, channel_name: String) -> Resu
         ..Default::default()
     };
     let title = format!("Fleetcomms admin: {channel_name}");
-    let worker_shared = shared.clone();
-    let worker_channel = channel_id.clone();
     // The window blocks this thread until it is closed; the worker runs on the runtime.
     tokio::task::block_in_place(move || {
         eframe::run_native(
             &title,
             options,
             Box::new(move |cc| {
-                let ctx = cc.egui_ctx.clone();
-                runtime.spawn(worker(api, worker_channel, worker_shared, rx, ctx));
-                Ok(Box::new(Panel {
+                Ok(Box::new(Standalone(Panel::new(
+                    api,
                     me,
                     channel_id,
-                    shared,
-                    tx,
-                    filter: String::new(),
-                    new_group: String::new(),
-                    new_group_command: false,
-                    template_name: String::new(),
-                    template_pick: None,
-                    renaming: HashMap::new(),
-                    confirm_dissolve: None,
-                    chat_text: String::new(),
-                    textures: HashMap::new(),
-                    requested: HashSet::new(),
-                    confirm_clear: None,
-                    picture_kb: None,
-                    overlay_secs: crate::config::Config::load()
-                        .map(|c| c.chat.overlay_secs)
-                        .unwrap_or(10),
-                }))
+                    cc.egui_ctx.clone(),
+                    &runtime,
+                ))))
             }),
         )
     })
     .map_err(|e| anyhow::anyhow!("could not open the window: {e}"))
+}
+
+/// `fleetcomms panel`: the panel as its own window.
+struct Standalone(Panel);
+
+impl eframe::App for Standalone {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.0.show(ui, false, &mut |_| {}, &mut |_, _| {});
+    }
+}
+
+impl Panel {
+    /// A panel for one channel; its worker runs on `runtime` until the panel
+    /// is dropped.
+    pub fn new(
+        api: Api,
+        me: UserInfo,
+        channel_id: String,
+        ctx: egui::Context,
+        runtime: &tokio::runtime::Handle,
+    ) -> Self {
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let (tx, rx) = mpsc::unbounded_channel();
+        let _ = tx.send(Cmd::Refresh);
+        runtime.spawn(worker(api, channel_id.clone(), shared.clone(), rx, ctx));
+        Panel {
+            me,
+            channel_id,
+            shared,
+            tx,
+            filter: String::new(),
+            new_group: String::new(),
+            new_group_command: false,
+            template_name: String::new(),
+            template_pick: None,
+            renaming: HashMap::new(),
+            confirm_dissolve: None,
+            chat_text: String::new(),
+            textures: HashMap::new(),
+            requested: HashSet::new(),
+            confirm_clear: None,
+            picture_kb: None,
+            overlay_secs: crate::config::Config::load()
+                .map(|c| c.chat.overlay_secs)
+                .unwrap_or(10),
+        }
+    }
+
+    pub fn channel_id(&self) -> &str {
+        &self.channel_id
+    }
+
+    /// The channel as last fetched, for the app's voice controls.
+    pub fn roster(&self) -> Option<Roster> {
+        self.shared.lock().expect("panel state").roster.clone()
+    }
 }
 
 // --- worker ----------------------------------------------------------------------
@@ -646,7 +678,7 @@ async fn run_cmd(api: &mut Api, channel_id: &str, cmd: Cmd) -> Result<String> {
 
 // --- window ----------------------------------------------------------------------
 
-struct Panel {
+pub struct Panel {
     me: UserInfo,
     channel_id: String,
     shared: Arc<Mutex<Shared>>,
@@ -760,7 +792,16 @@ impl Panel {
         });
     }
 
-    fn top_bar(&mut self, ui: &mut egui::Ui, s: &Shared) {
+    /// Whether you run this channel: Org admins, and Fleet command appointed to it.
+    fn runs(&self, s: &Shared) -> bool {
+        self.me.role == AppRole::OrgAdmin
+            || (self.me.role >= AppRole::FleetCommand
+                && s.roster
+                    .as_ref()
+                    .is_some_and(|r| r.commanders.contains(&self.me.id)))
+    }
+
+    fn top_bar(&mut self, ui: &mut egui::Ui, s: &Shared, runs: bool, embedded: bool) {
         ui.horizontal(|ui| {
             let name = s
                 .roster
@@ -776,7 +817,18 @@ impl Panel {
             if ui.button("Refresh").clicked() {
                 self.send(Cmd::Refresh);
             }
-            if let Some(r) = &s.roster {
+            if let Some(r) = &s.roster
+                && !runs
+            {
+                ui.label(if r.channel.voice_activation {
+                    "voice activation allowed"
+                } else {
+                    "push-to-talk only"
+                });
+            }
+            if let Some(r) = &s.roster
+                && runs
+            {
                 let mut vox = r.channel.voice_activation;
                 if ui
                     .checkbox(&mut vox, "voice activation allowed")
@@ -793,26 +845,32 @@ impl Panel {
                     });
                 }
             }
-            let mut away = s
-                .users
-                .iter()
-                .find(|u| u.id == self.me.id)
-                .map(|u| u.away)
-                .or_else(|| {
-                    s.roster.as_ref().and_then(|r| {
-                        r.members
-                            .iter()
-                            .find(|m| m.user_id == self.me.id)
-                            .map(|m| m.away)
+            // The app window has its own away box.
+            if !embedded {
+                let mut away = s
+                    .users
+                    .iter()
+                    .find(|u| u.id == self.me.id)
+                    .map(|u| u.away)
+                    .or_else(|| {
+                        s.roster.as_ref().and_then(|r| {
+                            r.members
+                                .iter()
+                                .find(|m| m.user_id == self.me.id)
+                                .map(|m| m.away)
+                        })
                     })
-                })
-                .unwrap_or(false);
-            if ui
-                .checkbox(&mut away, "I'm away")
-                .on_hover_text("Others see \"away\" next to your name")
-                .changed()
-            {
-                self.send(Cmd::SetAway { away });
+                    .unwrap_or(false);
+                if ui
+                    .checkbox(&mut away, "I'm away")
+                    .on_hover_text("Others see \"away\" next to your name")
+                    .changed()
+                {
+                    self.send(Cmd::SetAway { away });
+                }
+            }
+            if !runs {
+                return;
             }
             ui.separator();
             ui.label("New group:");
@@ -827,6 +885,38 @@ impl Panel {
                 self.new_group_command = false;
             }
         });
+        if runs {
+            self.templates_row(ui, s);
+        }
+        if let Some(r) = &s.roster
+            && !r.commanders.is_empty()
+        {
+            let names: Vec<String> = r
+                .commanders
+                .iter()
+                .map(|id| {
+                    s.users
+                        .iter()
+                        .find(|u| &u.id == id)
+                        .map(|u| u.display_name.clone())
+                        .or_else(|| {
+                            r.members
+                                .iter()
+                                .find(|m| &m.user_id == id)
+                                .map(|m| m.display_name.clone())
+                        })
+                        .unwrap_or_else(|| id.clone())
+                })
+                .collect();
+            ui.label(format!("Run by {} (and every Org admin)", names.join(", ")));
+        }
+        match &s.error {
+            Some(e) => ui.colored_label(egui::Color32::from_rgb(230, 90, 90), e),
+            None => ui.label(&s.status),
+        };
+    }
+
+    fn templates_row(&mut self, ui: &mut egui::Ui, s: &Shared) {
         ui.horizontal(|ui| {
             ui.label("Template:");
             let picked = self
@@ -859,29 +949,47 @@ impl Panel {
                 self.template_name.clear();
             }
         });
-        if let Some(r) = &s.roster
-            && !r.commanders.is_empty()
-        {
-            let names: Vec<String> = r
-                .commanders
-                .iter()
-                .map(|id| {
-                    s.users
-                        .iter()
-                        .find(|u| &u.id == id)
-                        .map(|u| u.display_name.clone())
-                        .unwrap_or_else(|| id.clone())
-                })
-                .collect();
-            ui.label(format!("Run by {} (and every Org admin)", names.join(", ")));
-        }
-        match &s.error {
-            Some(e) => ui.colored_label(egui::Color32::from_rgb(230, 90, 90), e),
-            None => ui.label(&s.status),
-        };
     }
 
-    fn group_column(&mut self, ui: &mut egui::Ui, s: &Shared, gi: usize) -> Option<Cmd> {
+    /// A group's column as members see it: who is in it, and the app's
+    /// join and listen buttons.
+    fn group_view(&self, ui: &mut egui::Ui, s: &Shared, gi: usize, extra: GroupExtra) {
+        let Some(r) = s.roster.as_ref() else { return };
+        let g = &r.channel.groups[gi];
+        let height = column_height(ui);
+        egui::Frame::group(ui.style())
+            .inner_margin(6.0)
+            .show(ui, |ui| {
+                ui.set_width(COLUMN);
+                ui.set_min_height(height);
+                ui.horizontal(|ui| {
+                    ui.strong(&g.name);
+                    if g.kind == GroupKind::Command {
+                        ui.label("command net");
+                    }
+                    if g.locked {
+                        ui.label("locked");
+                    }
+                });
+                extra(ui, g);
+                ui.separator();
+                let members: Vec<_> = r.members.iter().filter(|m| m.group_id == g.id).collect();
+                if members.is_empty() {
+                    ui.weak("Nobody yet");
+                }
+                for m in members {
+                    ui.label(member_text(m)).on_hover_text(m.role.to_string());
+                }
+            });
+    }
+
+    fn group_column(
+        &mut self,
+        ui: &mut egui::Ui,
+        s: &Shared,
+        gi: usize,
+        extra: GroupExtra,
+    ) -> Option<Cmd> {
         let r = s.roster.as_ref()?;
         let g = &r.channel.groups[gi];
         let mut out = None;
@@ -974,6 +1082,7 @@ impl Panel {
                     }
                 });
             }
+            extra(ui, g);
             if self.confirm_dissolve.as_deref() == Some(g.id.as_str()) {
                 ui.horizontal(|ui| {
                     ui.colored_label(egui::Color32::from_rgb(230, 150, 60), "Dissolve?");
@@ -995,16 +1104,7 @@ impl Panel {
             }
             for m in members {
                 ui.horizontal(|ui| {
-                    let mut text = m.display_name.clone();
-                    if m.is_lead {
-                        text = format!("{text}  (lead)");
-                    }
-                    if m.muted {
-                        text = format!("{text}  (muted)");
-                    }
-                    if m.away {
-                        text = format!("{text}  (away)");
-                    }
+                    let text = member_text(m);
                     ui.dnd_drag_source(
                         egui::Id::unique(("member", &m.user_id)),
                         Drag {
@@ -1096,6 +1196,24 @@ impl Panel {
         out
     }
 }
+
+/// A person in a group column, with lead, muted and away marks.
+fn member_text(m: &fleetcomms_proto::Member) -> String {
+    let mut text = m.display_name.clone();
+    if m.is_lead {
+        text = format!("{text}  (lead)");
+    }
+    if m.muted {
+        text = format!("{text}  (muted)");
+    }
+    if m.away {
+        text = format!("{text}  (away)");
+    }
+    text
+}
+
+/// Draws the app's buttons (join, move, listen) under a group's name.
+pub type GroupExtra<'a> = &'a mut dyn FnMut(&mut egui::Ui, &fleetcomms_proto::Group);
 
 /// A chat's name in the picker.
 fn chat_label(r: &ChatRoom) -> String {
@@ -1228,6 +1346,19 @@ impl Panel {
                             if m.pinned {
                                 ui.weak("(pinned)");
                             }
+                            // Chat admins remove any message or picture; everyone their own.
+                            if (room.access.admin || mine)
+                                && ui
+                                    .small_button("x")
+                                    .on_hover_text(if m.picture.is_some() {
+                                        "Delete this picture"
+                                    } else {
+                                        "Delete this message"
+                                    })
+                                    .clicked()
+                            {
+                                out.push(Cmd::ChatDelete { id: m.id });
+                            }
                         })
                         .response
                         .interact(egui::Sense::click());
@@ -1235,7 +1366,8 @@ impl Panel {
                         self.picture(ui, s, m, &mut out);
                     }
                     if room.access.admin || mine {
-                        let resp = resp.on_hover_text("Right-click for pin and delete");
+                        let resp =
+                            resp.on_hover_text("Right-click for pin and delete, or x to delete");
                         resp.context_menu(|ui| {
                             if room.access.admin {
                                 let label = if m.pinned { "Unpin" } else { "Pin" };
@@ -1481,8 +1613,19 @@ impl Panel {
 
 const RETENTION_STEPS: [u32; 6] = [0, 1, 7, 30, 90, 365];
 
-impl eframe::App for Panel {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+impl Panel {
+    /// Draw the panel into `ui`: the channel bar on top (with `top` below it,
+    /// where the app puts its voice controls), the chat on the right and the
+    /// groups in the middle. People who run the channel get the admin tools;
+    /// everyone else sees who is where. `embedded` leaves out what the app
+    /// window shows itself.
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        embedded: bool,
+        top: &mut dyn FnMut(&mut egui::Ui),
+        group: &mut dyn FnMut(&mut egui::Ui, &fleetcomms_proto::Group),
+    ) {
         // Work on a copy so requests can be sent while drawing.
         let snapshot = {
             let s = self.shared.lock().expect("panel state");
@@ -1500,8 +1643,10 @@ impl eframe::App for Panel {
                 pictures: s.pictures.clone(),
             }
         };
+        let runs = self.runs(&snapshot);
         egui::Panel::top("top").show(ui, |ui| {
-            self.top_bar(ui, &snapshot);
+            self.top_bar(ui, &snapshot, runs, embedded);
+            top(ui);
         });
         // A picture file dropped on the window goes to the open chat.
         let dropped: Vec<PathBuf> = ui.input(|i| {
@@ -1544,7 +1689,7 @@ impl eframe::App for Panel {
             });
         egui::CentralPanel::default().show(ui, |ui| {
             let Some(r) = &snapshot.roster else {
-                ui.label(format!("Loading {}...", self.channel_id));
+                ui.label("Loading...");
                 return;
             };
             let mut cmds = Vec::new();
@@ -1553,14 +1698,30 @@ impl eframe::App for Panel {
                 .show(ui, |ui| {
                     ui.horizontal_top(|ui| {
                         // Each column lays out top to bottom inside the row.
-                        cmds.extend(
-                            ui.vertical(|ui| self.unassigned_column(ui, &snapshot))
-                                .inner,
-                        );
-                        for gi in 0..r.channel.groups.len() {
+                        if runs {
                             cmds.extend(
-                                ui.vertical(|ui| self.group_column(ui, &snapshot, gi)).inner,
+                                ui.vertical(|ui| self.unassigned_column(ui, &snapshot))
+                                    .inner,
                             );
+                        }
+                        if r.channel.groups.is_empty() {
+                            ui.weak(if runs {
+                                "No groups yet: add one above."
+                            } else {
+                                "No groups yet."
+                            });
+                        }
+                        for gi in 0..r.channel.groups.len() {
+                            if runs {
+                                cmds.extend(
+                                    ui.vertical(|ui| {
+                                        self.group_column(ui, &snapshot, gi, &mut *group)
+                                    })
+                                    .inner,
+                                );
+                            } else {
+                                ui.vertical(|ui| self.group_view(ui, &snapshot, gi, &mut *group));
+                            }
                         }
                     });
                 });

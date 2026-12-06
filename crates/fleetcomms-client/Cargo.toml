@@ -1,6 +1,6 @@
 [package]
 name = "fleetcomms-client"
-description = "Fleetcomms desktop client (command-line stage: Discord login and push-to-talk voice)"
+description = "Fleetcomms desktop client: the app window, and commands for the terminal"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -40,3 +40,5 @@ url = "2"
 [target.'cfg(windows)'.dependencies]
 # The panel's "Picture..." file dialog.
 rfd = "0.15"
+# Closing the console window when the app is started by a double-click.
+windows-sys = { version = "0.101", features = ["Win32_System_Console"] }
