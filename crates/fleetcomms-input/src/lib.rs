@@ -14,8 +14,11 @@ use anyhow::{Context, Result, bail};
 use std::fmt;
 use std::str::FromStr;
 
+mod level;
 #[cfg(windows)]
 mod windows;
+
+pub use level::{FLOOR_DB, MicMeter, VoiceGate, level_db, mic_levels};
 
 /// One physical button or key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

@@ -598,7 +598,7 @@ pub fn is_unique_violation(e: &anyhow::Error) -> bool {
 }
 
 pub async fn list_channels(db: &Db) -> Result<Vec<Channel>> {
-    let chans = sqlx::query("SELECT id, name FROM channels ORDER BY created_at")
+    let chans = sqlx::query("SELECT id, name, voice_activation FROM channels ORDER BY created_at")
         .fetch_all(db)
         .await?;
     let groups = sqlx::query(&format!(
@@ -620,13 +620,14 @@ pub async fn list_channels(db: &Db) -> Result<Vec<Channel>> {
             id: cid,
             name: c.try_get("name")?,
             groups: gs,
+            voice_activation: c.try_get::<i64, _>("voice_activation")? != 0,
         });
     }
     Ok(out)
 }
 
 pub async fn get_channel(db: &Db, channel_id: &str) -> Result<Option<Channel>> {
-    let Some(c) = sqlx::query("SELECT id, name FROM channels WHERE id = ?")
+    let Some(c) = sqlx::query("SELECT id, name, voice_activation FROM channels WHERE id = ?")
         .bind(channel_id)
         .fetch_optional(db)
         .await?
@@ -643,6 +644,7 @@ pub async fn get_channel(db: &Db, channel_id: &str) -> Result<Option<Channel>> {
         id: c.try_get("id")?,
         name: c.try_get("name")?,
         groups: groups.iter().map(row_to_group).collect::<Result<_>>()?,
+        voice_activation: c.try_get::<i64, _>("voice_activation")? != 0,
     }))
 }
 
@@ -673,6 +675,7 @@ pub async fn create_channel_with_groups(
         id,
         name: name.to_string(),
         groups: out,
+        voice_activation: false,
     })
 }
 
@@ -1011,7 +1014,7 @@ pub async fn unkick(db: &Db, channel_id: &str, user_id: &str) -> Result<()> {
 
 pub async fn roster_members(db: &Db, channel_id: &str) -> Result<Vec<Member>> {
     let rows = sqlx::query(
-        "SELECT a.user_id, u.display_name, u.role, a.group_id, a.is_lead,
+        "SELECT a.user_id, u.display_name, u.role, a.group_id, a.is_lead, u.away,
                 COALESCE(f.muted, 0) AS muted
          FROM assignments a JOIN users u ON u.id = a.user_id
          LEFT JOIN channel_flags f ON f.channel_id = a.channel_id AND f.user_id = a.user_id
@@ -1033,6 +1036,7 @@ pub async fn roster_members(db: &Db, channel_id: &str) -> Result<Vec<Member>> {
                 group_id: r.try_get("group_id")?,
                 is_lead: r.try_get::<i64, _>("is_lead")? != 0,
                 muted: r.try_get::<i64, _>("muted")? != 0,
+                away: r.try_get::<i64, _>("away")? != 0,
             })
         })
         .collect()
@@ -1040,7 +1044,7 @@ pub async fn roster_members(db: &Db, channel_id: &str) -> Result<Vec<Member>> {
 
 pub async fn list_users(db: &Db) -> Result<Vec<UserSummary>> {
     let rows = sqlx::query(
-        "SELECT id, display_name, role FROM users WHERE disabled = 0 ORDER BY display_name COLLATE NOCASE",
+        "SELECT id, display_name, role, away FROM users WHERE disabled = 0 ORDER BY display_name COLLATE NOCASE",
     )
     .fetch_all(db)
     .await?;
@@ -1053,9 +1057,28 @@ pub async fn list_users(db: &Db) -> Result<Vec<UserSummary>> {
                     .try_get::<String, _>("role")?
                     .parse()
                     .map_err(anyhow::Error::msg)?,
+                away: r.try_get::<i64, _>("away")? != 0,
             })
         })
         .collect()
+}
+
+pub async fn set_voice_activation(db: &Db, channel_id: &str, on: bool) -> Result<()> {
+    sqlx::query("UPDATE channels SET voice_activation = ? WHERE id = ?")
+        .bind(on as i64)
+        .bind(channel_id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+pub async fn set_away(db: &Db, user_id: &str, away: bool) -> Result<()> {
+    sqlx::query("UPDATE users SET away = ? WHERE id = ?")
+        .bind(away as i64)
+        .bind(user_id)
+        .execute(db)
+        .await?;
+    Ok(())
 }
 
 // --- templates ------------------------------------------------------------------

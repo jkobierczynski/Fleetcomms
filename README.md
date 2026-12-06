@@ -91,6 +91,16 @@ fleetcomms overlay --enabled false        # switch it off
 
 Each change is saved and shows an 8-second preview, so run it with the game open to place the overlay. The same settings can be edited in `client.toml` under `[overlay]` (`x`, `y`, `corner`, `opacity`, `hide_from_capture`, `enabled`). `fleetcomms join ... --no-overlay` skips it once.
 
+**Voice activation.** Channels are push-to-talk only unless the people who run them allow voice activation (the panel's "voice activation allowed" box, or `fleetcomms channel-settings "Op Night" --voice-activation on`). Where it is allowed, members who switch it on transmit to their own group while they speak; push-to-talk keeps working for every net.
+
+```sh
+fleetcomms voice-activation --test             # shows your microphone level for 15 s, with the threshold marked
+fleetcomms voice-activation on --threshold -40 # speech louder than -40 dB opens the mic
+fleetcomms voice-activation off
+```
+
+**Away.** `fleetcomms away` (and `away off`), the panel's "I'm away" box, or `a` in the `join` window. Everyone sees "away" next to your name in the overlay, the panel and `roster`; voice activation pauses while you are away.
+
 ### Chat
 
 Chat follows the voice structure: org-wide announcements and org chat, a chat and a command chat per channel, and a chat per voice group (it goes when the group is dissolved). Members also start ad-hoc groups and send direct messages. Guests only get the channel chat of the op they joined. Chat works without being in voice.
@@ -104,9 +114,29 @@ fleetcomms chat new Wingmen Ann Ben                     # ad-hoc group; also add
 fleetcomms chat tail                                     # follow everything live
 ```
 
-While you are in voice, messages from that channel's chats, your direct messages, ad-hoc groups and the org chats print in the terminal and show under the overlay's roster for 10 seconds. Admins of a chat (Org admins; Fleet command for their channels; group leads for their group chat; the creator of an ad-hoc group) can `chat pin`, `chat delete`, `chat slow`, `chat mute`, `chat retention` and `chat archive`. Typing in-game from the overlay, canned HOTAS messages and text-to-speech come next.
+While you are in voice, messages from that channel's chats, your direct messages, ad-hoc groups and the org chats print in the terminal and show under the overlay's roster for 10 seconds. Admins of a chat (Org admins; Fleet command for their channels; group leads for their group chat; the creator of an ad-hoc group) can `chat pin`, `chat delete`, `chat slow`, `chat mute`, `chat retention` and `chat archive`.
 
-Messages are stored in plain text on the org server for now; end-to-end encryption arrives with step 7.
+In game (while in voice, with the overlay on):
+
+- **Type:** press **Shift+Enter**. The overlay takes focus and shows a text box. Enter sends, Esc cancels, Tab switches chat (your group, command, channel, chats that wrote to you lately, org). It starts on the chat that last wrote to you within two minutes, so replying is Shift+Enter, type, Enter. Focus then goes back to the game. Change the key with `fleetcomms chat hotkey ctrl+t`, `chat hotkey --press` (a joystick button works too) or `chat hotkey off`.
+- **Canned messages:** `fleetcomms chat canned add RTB --to group` and press a joystick button; that button then posts "RTB" to your group chat. `--to` is group, command, channel or org. `chat canned` lists them, `chat canned remove 2` removes one. A button does one thing: binding it here takes it off push-to-talk and the other way around.
+- **Read aloud:** `fleetcomms chat speak on` reads incoming chat with the Windows voice ("Ann, group: form up on me"). `--rate -10..10` and `--volume 0..100` tune it; your own messages are not read.
+
+The admin panel (`fleetcomms panel`) has the chat on the right: pick a chat, read and write, post pictures, right-click a message or picture to pin or delete it. For the chats you run, "Chat settings" sets whether members may write (off: only admins write, members read), whether members may post pictures (admins always may), the largest picture, slow mode, how long messages are kept, archive, and deletes all pictures or all messages. "This PC" sets how long chat lines stay in your overlay.
+
+Pictures are PNG, JPEG, GIF or WebP (no SVG), checked by their content, up to the chat's limit (1 MB by default, at most 8 MB). In the panel use "Picture..." or drop a file on the window; from the command line:
+
+```sh
+fleetcomms chat picture "Op Night / Wing Alpha" route.png Tonight's route
+fleetcomms chat save-picture 42 route.png
+fleetcomms chat rules "Org chat" --members-write off --member-pictures on --picture-kb 2048
+fleetcomms chat clear "Org chat" --pictures                  # or without --pictures: every message
+fleetcomms chat overlay-seconds 20                           # how long chat lines stay in the overlay
+```
+
+The overlay and the terminal show pictures as "[picture, 19 KB]" with their caption.
+
+Messages and pictures are stored unencrypted on the org server for now; end-to-end encryption arrives with step 7.
 
 ## Develop
 

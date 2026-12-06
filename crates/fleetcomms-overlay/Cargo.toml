@@ -1,6 +1,6 @@
 [package]
 name = "fleetcomms-overlay"
-description = "Fleetcomms in-game overlay: a click-through roster window with speaking indicators (Windows)"
+description = "Fleetcomms in-game overlay: a click-through roster window with speaking indicators, chat typing and text-to-speech (Windows)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -16,8 +16,12 @@ windows = { version = "0.101", features = [
     "Win32_Graphics_DirectWrite",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_Media_Speech",
+    "Win32_System_Com",
     "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
     "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
 windows-numerics = "0.101"

@@ -23,7 +23,9 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/logout", post(logout))
         .route("/auth/invite", post(redeem_invite))
         .route("/me", get(me))
+        .route("/me/status", axum::routing::put(set_status))
         .route("/channels", get(list_channels).post(create_channel))
+        .route("/channels/{id}", patch(update_channel))
         .route("/channels/{id}/groups", post(create_group))
         .route("/channels/{id}/roster", get(roster))
         .route("/channels/{id}/assign", post(assign))
@@ -366,7 +368,55 @@ async fn me(State(s): State<AppState>, AuthUser(c): AuthUser) -> ApiResult<Json<
     Ok(Json(user.info()))
 }
 
+/// Away or back; everyone sees it in rosters and the overlay.
+async fn set_status(
+    State(s): State<AppState>,
+    AuthUser(c): AuthUser,
+    Json(req): Json<StatusRequest>,
+) -> ApiResult<()> {
+    db::set_away(&s.db, &c.sub, req.away).await?;
+    s.send(
+        Audience::All,
+        ServerEvent::Away {
+            user_id: c.sub.clone(),
+            away: req.away,
+        },
+    );
+    Ok(())
+}
+
 // --- Channels and groups ---------------------------------------------------------
+
+/// Channel settings, for the people who run it: voice activation allowed or
+/// push-to-talk only.
+async fn update_channel(
+    State(s): State<AppState>,
+    AuthUser(c): AuthUser,
+    Path(channel_id): Path<String>,
+    Json(req): Json<UpdateChannelRequest>,
+) -> ApiResult<Json<Channel>> {
+    runner(&s, &channel_id, &c.sub).await?;
+    if let Some(on) = req.voice_activation {
+        db::set_voice_activation(&s.db, &channel_id, on).await?;
+        db::audit(
+            &s.db,
+            &c.sub,
+            if on {
+                "voice_activation_allowed"
+            } else {
+                "push_to_talk_required"
+            },
+            &channel_id,
+        )
+        .await;
+        // Clients learn it from their next plan.
+        s.plan_changed(&channel_id);
+    }
+    db::get_channel(&s.db, &channel_id)
+        .await?
+        .map(Json)
+        .ok_or_else(|| ApiError::NotFound("no such channel".into()))
+}
 
 async fn list_channels(State(s): State<AppState>, _: AuthUser) -> ApiResult<Json<Vec<Channel>>> {
     Ok(Json(db::list_channels(&s.db).await?))
@@ -963,6 +1013,7 @@ async fn voice_plan(
     }
     Ok(Json(VoicePlan {
         url: s.voice.url().to_string(),
+        voice_activation: ctx.channel.voice_activation,
         channel: ctx.channel.id,
         grants,
     }))

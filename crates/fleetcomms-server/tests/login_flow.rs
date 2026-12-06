@@ -166,6 +166,37 @@ impl Api {
         (status, bytes, location)
     }
 
+    /// A request with a binary body; returns status, body and content type.
+    async fn raw(
+        &self,
+        method: &str,
+        uri: &str,
+        token: &str,
+        body: Vec<u8>,
+    ) -> (StatusCode, Vec<u8>, Option<String>) {
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .body(Body::from(body))
+            .unwrap();
+        let resp = self.app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let ct = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .map(|v| v.to_str().unwrap().to_string());
+        let bytes = resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec();
+        (status, bytes, ct)
+    }
+
     async fn json<T: DeserializeOwned>(
         &self,
         method: &str,
@@ -1276,4 +1307,290 @@ async fn chat_rooms_follow_voice_and_admin_tools_work() {
     assert_eq!(status, StatusCode::OK);
     let admin_rooms: Vec<ChatRoom> = api.json("GET", "/chat/rooms", Some(admin), None).await;
     assert!(!names(&admin_rooms).contains(&"Op / Mining"));
+}
+
+/// A tiny PNG-looking payload of `len` bytes (the server only sniffs the header).
+fn png(len: usize) -> Vec<u8> {
+    let mut v = b"\x89PNG\r\n\x1a\n".to_vec();
+    v.resize(len.max(8), 7);
+    v
+}
+
+#[tokio::test]
+async fn chat_pictures_and_member_rules() {
+    let roles: Roles = Arc::new(Mutex::new(Some(vec!["1"])));
+    let api = setup(roles).await;
+    let admin = discord_login(&api, &SigningKey::from_bytes(&[9u8; 32]))
+        .await
+        .access_token;
+    let admin = admin.as_str();
+    let ann = invited(&api, admin, "member", "Ann", 31).await;
+    let ann_t = ann.access_token.as_str();
+
+    let rooms: Vec<ChatRoom> = api.json("GET", "/chat/rooms", Some(ann_t), None).await;
+    let org = room(&rooms, "Org chat");
+    assert!(
+        org.access.post && !org.access.pictures,
+        "members: text only"
+    );
+    assert!(org.members_may_post && !org.members_may_post_pictures);
+    assert_eq!(org.max_picture_kb, DEFAULT_PICTURE_KB);
+
+    // Admins post pictures; the type comes from the bytes.
+    let (status, body, _) = api
+        .raw(
+            "POST",
+            "/chat/rooms/org/pictures?caption=Route",
+            admin,
+            png(3000),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let pic: ChatMessage = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        pic.picture,
+        Some(ChatPicture {
+            mime: "image/png".into(),
+            bytes: 3000
+        })
+    );
+    assert_eq!(pic.body, "Route");
+    let (status, _, _) = api
+        .raw(
+            "POST",
+            "/chat/rooms/org/pictures",
+            admin,
+            b"<svg onload=x>".to_vec(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "no SVG or unknown types");
+    let (status, _, _) = api
+        .raw("POST", "/chat/rooms/org/pictures", ann_t, png(100))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "members need permission");
+
+    // Everyone who reads the chat gets the picture, with its own type.
+    let (status, bytes, ct) = api
+        .raw("GET", &format!("/chat/pictures/{}", pic.id), ann_t, vec![])
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bytes, png(3000));
+    assert_eq!(ct.as_deref(), Some("image/png"));
+    let history: Vec<ChatMessage> = api
+        .json("GET", "/chat/rooms/org/messages", Some(ann_t), None)
+        .await;
+    assert_eq!(history[0].picture.as_ref().unwrap().bytes, 3000);
+
+    // Pictures for members, at most 2 KB.
+    let _: ChatRoom = api
+        .json(
+            "PATCH",
+            "/chat/rooms/org",
+            Some(admin),
+            Some(json!({"members_may_post_pictures": true, "max_picture_kb": 2})),
+        )
+        .await;
+    let (status, _, _) = api
+        .raw("POST", "/chat/rooms/org/pictures", ann_t, png(2048))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body, _) = api
+        .raw("POST", "/chat/rooms/org/pictures", ann_t, png(2049))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(String::from_utf8_lossy(&body).contains("up to 2 KB"));
+    let (status, _, _) = api
+        .call(
+            "PATCH",
+            "/chat/rooms/org",
+            Some(admin),
+            Some(json!({"max_picture_kb": MAX_PICTURE_KB + 1})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _, _) = api
+        .call(
+            "PATCH",
+            "/chat/rooms/org",
+            Some(ann_t),
+            Some(json!({"members_may_post_pictures": false})),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "members do not set the rules"
+    );
+
+    // Only admins write.
+    let _: ChatRoom = api
+        .json(
+            "PATCH",
+            "/chat/rooms/org",
+            Some(admin),
+            Some(json!({"members_may_post": false})),
+        )
+        .await;
+    let rooms: Vec<ChatRoom> = api.json("GET", "/chat/rooms", Some(ann_t), None).await;
+    let org = room(&rooms, "Org chat");
+    assert!(org.access.read && !org.access.post && !org.access.pictures);
+    let (status, body, _) = api
+        .call(
+            "POST",
+            "/chat/rooms/org/messages",
+            Some(ann_t),
+            Some(json!({"body": "hello?"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(String::from_utf8_lossy(&body).contains("only the chat's admins write"));
+    let _: ChatMessage = api
+        .json(
+            "POST",
+            "/chat/rooms/org/messages",
+            Some(admin),
+            Some(json!({"body": "Briefing at 20:00"})),
+        )
+        .await;
+
+    // Clearing the pictures keeps the text; clearing all empties the chat.
+    let (status, _, _) = api
+        .call(
+            "POST",
+            "/chat/rooms/org/clear",
+            Some(ann_t),
+            Some(json!({"pictures_only": true})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let n: u64 = api
+        .json(
+            "POST",
+            "/chat/rooms/org/clear",
+            Some(admin),
+            Some(json!({"pictures_only": true})),
+        )
+        .await;
+    assert_eq!(n, 2);
+    let history: Vec<ChatMessage> = api
+        .json("GET", "/chat/rooms/org/messages", Some(admin), None)
+        .await;
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].body, "Briefing at 20:00");
+    let (status, _, _) = api
+        .raw("GET", &format!("/chat/pictures/{}", pic.id), admin, vec![])
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "the picture went with it");
+    let n: u64 = api
+        .json(
+            "POST",
+            "/chat/rooms/org/clear",
+            Some(admin),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(n, 1);
+}
+
+#[tokio::test]
+async fn voice_activation_rule_and_away_status() {
+    let roles: Roles = Arc::new(Mutex::new(Some(vec!["1"])));
+    let api = setup(roles).await;
+    let admin = discord_login(&api, &SigningKey::from_bytes(&[9u8; 32]))
+        .await
+        .access_token;
+    let admin = admin.as_str();
+    let ann = invited(&api, admin, "member", "Ann", 41).await;
+    let ann_t = ann.access_token.as_str();
+    let ch: Channel = api
+        .json(
+            "POST",
+            "/channels",
+            Some(admin),
+            Some(json!({"name": "Op"})),
+        )
+        .await;
+    assert!(!ch.voice_activation, "push-to-talk only by default");
+    let g: Group = api
+        .json(
+            "POST",
+            &format!("/channels/{}/groups", ch.id),
+            Some(admin),
+            Some(json!({"name": "Escort", "kind": "squad"})),
+        )
+        .await;
+    let plan: VoicePlan = api
+        .json(
+            "POST",
+            "/voice/plan",
+            Some(ann_t),
+            Some(json!({"channel_id": ch.id, "join_group": g.id})),
+        )
+        .await;
+    assert!(!plan.voice_activation);
+
+    let (status, _, _) = api
+        .call(
+            "PATCH",
+            &format!("/channels/{}", ch.id),
+            Some(ann_t),
+            Some(json!({"voice_activation": true})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "members do not set it");
+    let ch: Channel = api
+        .json(
+            "PATCH",
+            &format!("/channels/{}", ch.id),
+            Some(admin),
+            Some(json!({"voice_activation": true})),
+        )
+        .await;
+    assert!(ch.voice_activation);
+    let plan: VoicePlan = api
+        .json(
+            "POST",
+            "/voice/plan",
+            Some(ann_t),
+            Some(json!({"channel_id": ch.id})),
+        )
+        .await;
+    assert!(plan.voice_activation);
+
+    let (status, _, _) = api
+        .call(
+            "PUT",
+            "/me/status",
+            Some(ann_t),
+            Some(json!({"away": true})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let roster: Roster = api
+        .json(
+            "GET",
+            &format!("/channels/{}/roster", ch.id),
+            Some(admin),
+            None,
+        )
+        .await;
+    assert!(
+        roster
+            .members
+            .iter()
+            .any(|m| m.display_name == "Ann" && m.away)
+    );
+    let users: Vec<UserSummary> = api.json("GET", "/users", Some(admin), None).await;
+    assert!(users.iter().any(|u| u.display_name == "Ann" && u.away));
+    let (status, _, _) = api
+        .call(
+            "PUT",
+            "/me/status",
+            Some(ann_t),
+            Some(json!({"away": false})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let users: Vec<UserSummary> = api.json("GET", "/users", Some(admin), None).await;
+    assert!(users.iter().all(|u| !u.away));
 }

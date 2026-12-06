@@ -24,6 +24,8 @@ ed25519-dalek.workspace = true
 futures-util = "0.3"
 tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
 livekit = { version = "0.12", features = ["rustls-tls-webpki-roots"] }
+# Pictures in the panel's chat.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 open = "5"
 rand.workspace = true
 reqwest.workspace = true
@@ -34,3 +36,7 @@ toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 url = "2"
+
+[target.'cfg(windows)'.dependencies]
+# The panel's "Picture..." file dialog.
+rfd = "0.15"

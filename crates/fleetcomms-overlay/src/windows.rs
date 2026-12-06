@@ -1,6 +1,9 @@
 //! The Windows overlay window.
 
-use crate::{Options, View, chat_lines, metrics, size_for, visible_rows};
+use crate::{
+    Options, Prompt, Typing, TypingDone, TypingKey, View, chat_lines, metrics, size_for,
+    visible_rows,
+};
 use anyhow::{Result, bail};
 use std::sync::{Arc, Mutex, mpsc};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
@@ -26,25 +29,38 @@ use windows::Win32::Graphics::Gdi::{
     HGDIOBJ, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, SelectObject,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, SetFocus, VK_BACK, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_TAB,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, HWND_TOPMOST,
-    MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SetTimer, SetWindowDisplayAffinity, SetWindowPos, ShowWindow,
-    ULW_ALPHA, UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_CLOSE, WM_DESTROY, WM_TIMER,
-    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    GWL_EXSTYLE, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId,
+    HWND_TOPMOST, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SW_SHOWNOACTIVATE,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow,
+    SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WA_INACTIVE, WDA_EXCLUDEFROMCAPTURE,
+    WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_TIMER, WNDCLASSEXW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::w;
 
 const WM_REDRAW: u32 = WM_APP + 1;
+const WM_TYPE: u32 = WM_APP + 2;
 const TOPMOST_TIMER: usize = 1;
+
+type Done = Box<dyn FnOnce(TypingDone) + Send>;
+
+/// A typing request waiting for the overlay thread.
+type TypeRequest = Arc<Mutex<Option<(Prompt, Done)>>>;
 
 pub struct Window {
     hwnd: usize,
     pending: Arc<Mutex<Option<View>>>,
+    typing: TypeRequest,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -62,15 +78,18 @@ impl Drop for Window {
 impl Window {
     pub fn start(options: Options) -> Result<Window> {
         let pending: Arc<Mutex<Option<View>>> = Arc::new(Mutex::new(None));
+        let typing: TypeRequest = Arc::new(Mutex::new(None));
         let (tx, rx) = mpsc::channel::<Result<usize, String>>();
         let shared = pending.clone();
+        let shared_typing = typing.clone();
         let thread = std::thread::Builder::new()
             .name("fleetcomms-overlay".into())
-            .spawn(move || run(options, shared, tx))?;
+            .spawn(move || run(options, shared, shared_typing, tx))?;
         match rx.recv() {
             Ok(Ok(hwnd)) => Ok(Window {
                 hwnd,
                 pending,
+                typing,
                 thread: Some(thread),
             }),
             Ok(Err(e)) => {
@@ -87,6 +106,23 @@ impl Window {
             let _ = PostMessageW(Some(HWND(self.hwnd as _)), WM_REDRAW, WPARAM(0), LPARAM(0));
         }
     }
+
+    pub fn type_chat(&self, prompt: Prompt, done: Done) {
+        *self.typing.lock().unwrap_or_else(|e| e.into_inner()) = Some((prompt, done));
+        unsafe {
+            let _ = PostMessageW(Some(HWND(self.hwnd as _)), WM_TYPE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// The open text box.
+struct Open {
+    typing: Typing,
+    done: Done,
+    /// The window that had focus before (the game); it gets it back.
+    previous: HWND,
+    /// The first half of a character outside the Basic Multilingual Plane.
+    high_surrogate: Option<u16>,
 }
 
 struct Painter {
@@ -100,8 +136,12 @@ struct Painter {
 struct State {
     options: Options,
     pending: Arc<Mutex<Option<View>>>,
+    requests: TypeRequest,
     painter: Painter,
     shown: bool,
+    /// The last view, redrawn while typing.
+    view: Option<View>,
+    open: Option<Open>,
 }
 
 thread_local! {
@@ -142,6 +182,7 @@ fn text_format(
 fn run(
     options: Options,
     pending: Arc<Mutex<Option<View>>>,
+    requests: TypeRequest,
     ready: mpsc::Sender<Result<usize, String>>,
 ) {
     let setup = || -> windows::core::Result<HWND> {
@@ -194,8 +235,11 @@ fn run(
                 *s.borrow_mut() = Some(State {
                     options,
                     pending,
+                    requests,
                     painter,
                     shown: false,
+                    view: None,
+                    open: None,
                 })
             });
             // Games in borderless mode sometimes push themselves on top;
@@ -215,6 +259,8 @@ fn run(
     unsafe {
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            // Turns key presses into WM_CHAR for the text box.
+            let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
     }
@@ -227,6 +273,44 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             WM_REDRAW => {
                 redraw(hwnd);
                 LRESULT(0)
+            }
+            WM_TYPE => {
+                begin_typing(hwnd);
+                LRESULT(0)
+            }
+            WM_KEYDOWN => {
+                let vk = wparam.0 as u16;
+                let key = if vk == VK_RETURN.0 {
+                    Some(TypingKey::Enter)
+                } else if vk == VK_ESCAPE.0 {
+                    Some(TypingKey::Escape)
+                } else if vk == VK_BACK.0 {
+                    Some(TypingKey::Backspace)
+                } else if vk == VK_TAB.0 {
+                    Some(TypingKey::Tab {
+                        back: GetKeyState(VK_SHIFT.0 as i32) < 0,
+                    })
+                } else {
+                    None
+                };
+                match key {
+                    Some(k) => {
+                        typing_key(hwnd, k);
+                        LRESULT(0)
+                    }
+                    None => DefWindowProcW(hwnd, msg, wparam, lparam),
+                }
+            }
+            WM_CHAR => {
+                typing_char(hwnd, wparam.0 as u16);
+                LRESULT(0)
+            }
+            WM_ACTIVATE => {
+                // Switching away (Alt+Tab, a click on the game) cancels typing.
+                if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
+                    finish(hwnd, TypingDone::Cancel, false);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_TIMER => {
                 let _ = SetWindowPos(
@@ -245,6 +329,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 LRESULT(0)
             }
             WM_DESTROY => {
+                finish(hwnd, TypingDone::Cancel, true);
                 PostQuitMessage(0);
                 LRESULT(0)
             }
@@ -259,16 +344,135 @@ fn redraw(hwnd: HWND) {
         let Some(st) = guard.as_mut() else {
             return;
         };
-        let Some(view) = st.pending.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        if let Some(v) = st.pending.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            st.view = Some(v);
+        }
+        let Some(view) = &st.view else {
             return;
         };
-        if unsafe { paint(hwnd, st.options, &st.painter, &view) }.is_ok() && !st.shown {
+        let typing = st.open.as_ref().map(|o| &o.typing);
+        if unsafe { paint(hwnd, st.options, &st.painter, view, typing) }.is_ok() && !st.shown {
             unsafe {
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             }
             st.shown = true;
         }
     });
+}
+
+fn set_interactive(hwnd: HWND, on: bool) {
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let off = (WS_EX_TRANSPARENT.0 | WS_EX_NOACTIVATE.0) as isize;
+        let ex = if on { ex & !off } else { ex | off };
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+}
+
+/// Take focus from the game. Windows only lets the foreground window's
+/// thread hand out focus, so join its input queue for the moment it takes.
+fn take_focus(hwnd: HWND, previous: HWND) {
+    unsafe {
+        let theirs = GetWindowThreadProcessId(previous, None);
+        let ours = GetCurrentThreadId();
+        let attached =
+            theirs != 0 && theirs != ours && AttachThreadInput(ours, theirs, true).as_bool();
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetFocus(Some(hwnd));
+        if attached {
+            let _ = AttachThreadInput(ours, theirs, false);
+        }
+    }
+}
+
+fn begin_typing(hwnd: HWND) {
+    let started = STATE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let st = guard.as_mut()?;
+        let (prompt, done) = st
+            .requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()?;
+        if st.open.is_some() || st.view.is_none() {
+            return None; // Already typing, or nothing on screen yet.
+        }
+        let previous = unsafe { GetForegroundWindow() };
+        st.open = Some(Open {
+            typing: Typing::new(prompt),
+            done,
+            previous,
+            high_surrogate: None,
+        });
+        Some(previous)
+    });
+    let Some(previous) = started else { return };
+    set_interactive(hwnd, true);
+    take_focus(hwnd, previous);
+    if unsafe { GetForegroundWindow() } != hwnd {
+        // Windows refused the focus change; the keys would go to the game.
+        finish(hwnd, TypingDone::Cancel, false);
+        return;
+    }
+    redraw(hwnd);
+}
+
+/// Close the text box, give focus back and report how it ended.
+fn finish(hwnd: HWND, how: TypingDone, give_back_focus: bool) {
+    let open = STATE.with(|cell| cell.borrow_mut().as_mut().and_then(|st| st.open.take()));
+    let Some(open) = open else { return };
+    set_interactive(hwnd, false);
+    if give_back_focus && !open.previous.is_invalid() {
+        unsafe {
+            let _ = SetForegroundWindow(open.previous);
+        }
+    }
+    (open.done)(how);
+    redraw(hwnd);
+}
+
+fn typing_key(hwnd: HWND, key: TypingKey) {
+    let outcome = STATE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let open = guard.as_mut()?.open.as_mut()?;
+        Some(open.typing.key(key))
+    });
+    match outcome {
+        Some(Some(done)) => finish(hwnd, done, true),
+        Some(None) => redraw(hwnd),
+        None => {}
+    }
+}
+
+fn typing_char(hwnd: HWND, unit: u16) {
+    let ch = STATE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let open = guard.as_mut()?.open.as_mut()?;
+        if (0xD800..0xDC00).contains(&unit) {
+            open.high_surrogate = Some(unit);
+            return None;
+        }
+        let units: Vec<u16> = match open.high_surrogate.take() {
+            Some(hi) => vec![hi, unit],
+            None => vec![unit],
+        };
+        char::decode_utf16(units).next()?.ok()
+    });
+    // Enter, Tab, Backspace and Esc also arrive here as control characters;
+    // the text box ignores those (they were handled as WM_KEYDOWN).
+    if let Some(c) = ch.filter(|c| !c.is_control()) {
+        typing_key(hwnd, TypingKey::Char(c));
+    }
 }
 
 fn color(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
@@ -294,10 +498,11 @@ unsafe fn paint(
     options: Options,
     p: &Painter,
     view: &View,
+    typing: Option<&Typing>,
 ) -> windows::core::Result<()> {
     unsafe {
         let s = p.scale;
-        let (w, h) = size_for(view, s);
+        let (w, h) = size_for(view, typing.is_some(), s);
 
         let mut mi = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
@@ -360,6 +565,7 @@ unsafe fn paint(
             let lit = brush(color(0.30, 0.95, 0.50, 1.0))?;
             let lit_bg = brush(color(0.30, 0.95, 0.50, 0.16))?;
             let idle = brush(color(0.50, 0.55, 0.60, 0.8))?;
+            let field_bg = brush(color(0.0, 0.0, 0.0, 0.55))?;
 
             let (wf, hf) = (w as f32, h as f32);
             let pad = metrics::PAD * s;
@@ -418,16 +624,23 @@ unsafe fn paint(
                     },
                     if row.speaking { &lit } else { &idle },
                 );
-                let label = if row.is_me {
-                    format!("{} (you)", row.name)
-                } else {
-                    row.name.clone()
+                let label = match (row.is_me, row.away) {
+                    (true, true) => format!("{} (you, away)", row.name),
+                    (true, false) => format!("{} (you)", row.name),
+                    (false, true) => format!("{} (away)", row.name),
+                    (false, false) => row.name.clone(),
                 };
                 rt.DrawText(
                     &wide(&label),
                     &p.name,
                     &rect(pad + 24.0 * s, top, wf - pad - 4.0 * s, top + row_h),
-                    if row.speaking { &lit } else { &text },
+                    if row.speaking {
+                        &lit
+                    } else if row.away {
+                        &dim
+                    } else {
+                        &text
+                    },
                     D2D1_DRAW_TEXT_OPTIONS_CLIP,
                     DWRITE_MEASURING_MODE_NATURAL,
                 );
@@ -443,14 +656,11 @@ unsafe fn paint(
                     DWRITE_MEASURING_MODE_NATURAL,
                 );
             }
-            if more > 0 {
-                top += row_h;
-            }
+            // Below the roster, as size_for counts it.
+            let lines = rows.len().max(1) + usize::from(more > 0);
+            let mut top = pad + metrics::HEADER * s + row_h * lines as f32;
             let chat = chat_lines(view);
             if !chat.is_empty() {
-                if rows.is_empty() && more == 0 {
-                    top += row_h; // the "Nobody here yet" line
-                }
                 top += metrics::GAP * s;
                 rt.FillRectangle(&rect(pad, top - 3.0 * s, wf - pad, top - 2.0 * s), &idle);
                 let chat_h = metrics::CHAT_ROW * s;
@@ -465,6 +675,46 @@ unsafe fn paint(
                     );
                     top += chat_h;
                 }
+            }
+            if let Some(t) = typing {
+                top += metrics::GAP * s;
+                let box_h = metrics::TYPE_ROW * s;
+                let field = rect(pad, top + 1.0 * s, wf - pad, top + box_h - 1.0 * s);
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: field,
+                        radiusX: 4.0 * s,
+                        radiusY: 4.0 * s,
+                    },
+                    &field_bg,
+                );
+                rt.DrawRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: field,
+                        radiusX: 4.0 * s,
+                        radiusY: 4.0 * s,
+                    },
+                    &lit,
+                    1.0 * s,
+                    None,
+                );
+                rt.DrawText(
+                    &wide(&t.line()),
+                    &p.title,
+                    &rect(pad + 6.0 * s, top, wf - pad - 4.0 * s, top + box_h),
+                    &text,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+                top += box_h;
+                rt.DrawText(
+                    &wide(t.hint()),
+                    &p.title,
+                    &rect(pad + 4.0 * s, top, wf - pad, top + metrics::CHAT_ROW * s),
+                    &dim,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
             }
             rt.EndDraw(None, None)?;
 

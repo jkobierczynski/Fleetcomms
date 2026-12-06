@@ -1,6 +1,6 @@
 [package]
 name = "fleetcomms-input"
-description = "Background push-to-talk input for Fleetcomms: Windows Raw Input for keyboard and mouse, raw HID for joysticks"
+description = "Background push-to-talk input for Fleetcomms: Windows Raw Input for keyboard and mouse, raw HID for joysticks, and the microphone level for voice activation"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,6 +9,8 @@ license.workspace = true
 anyhow.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+# Microphone level for voice activation (WASAPI shared mode).
+cpal = "0.15"
 windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Devices_HumanInterfaceDevice",
