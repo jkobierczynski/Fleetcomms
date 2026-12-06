@@ -1,6 +1,6 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use fleetcomms_proto::AppRole;
+use fleetcomms_proto::{AppRole, GroupKind, TemplateGroup};
 use fleetcomms_server::{AppState, bot, config::Config, db, routes};
 use std::path::PathBuf;
 
@@ -30,8 +30,15 @@ enum Cmd {
         #[arg(long, default_value_t = 48)]
         hours: u32,
     },
-    /// Create a channel with groups, e.g. `channel "Op Night" "Command net" "Wing Alpha"`.
-    Channel { name: String, groups: Vec<String> },
+    /// Create a channel with groups, e.g.
+    /// `channel "Op Night" --command-net "Command net" "Wing Alpha" "Wing Bravo"`.
+    Channel {
+        name: String,
+        groups: Vec<String>,
+        /// Also create the channel's command net under this name.
+        #[arg(long)]
+        command_net: Option<String>,
+    },
 }
 
 #[tokio::main]
@@ -59,7 +66,22 @@ async fn main() -> Result<()> {
             .await;
             println!("{code}  ({role}, valid {hours}h, single use)");
         }
-        Cmd::Channel { name, groups } => {
+        Cmd::Channel {
+            name,
+            groups,
+            command_net,
+        } => {
+            let groups: Vec<TemplateGroup> = command_net
+                .map(|name| TemplateGroup {
+                    name,
+                    kind: GroupKind::Command,
+                })
+                .into_iter()
+                .chain(groups.into_iter().map(|name| TemplateGroup {
+                    name,
+                    kind: GroupKind::Squad,
+                }))
+                .collect();
             let ch = db::create_channel_with_groups(&state.db, &name, &groups).await?;
             db::audit(&state.db, "cli", "channel_created", &name).await;
             println!("created channel {} ({})", ch.name, ch.id);

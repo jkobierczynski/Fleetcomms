@@ -1,9 +1,11 @@
-//! Fleetcomms client, command-line stage (build step 1 and 2 of the design):
-//! sign in with Discord or an invite code, list channels, and join a group's
-//! voice room with push-to-talk.
+//! Fleetcomms client, command-line stage: sign in with Discord or an invite
+//! code, join a channel's nets with push-to-talk per net, and (for Fleet
+//! command) run groups from the command line.
 
+mod admin;
 mod api;
 mod config;
+mod events;
 mod login;
 mod ptt;
 mod store;
@@ -11,7 +13,16 @@ mod voice;
 
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
-use fleetcomms_proto::AppRole;
+use fleetcomms_proto::{AppRole, GroupKind, Net};
+
+fn parse_net(s: &str) -> Result<Net, String> {
+    match s.to_ascii_lowercase().as_str() {
+        "group" | "1" => Ok(Net::Primary),
+        "command" | "2" => Ok(Net::Command),
+        "broadcast" | "3" => Ok(Net::Broadcast),
+        _ => Err("use group, command or broadcast".into()),
+    }
+}
 
 #[derive(Parser)]
 #[command(name = "fleetcomms", version, about = "Fleetcomms voice client")]
@@ -41,11 +52,15 @@ enum Cmd {
     Whoami,
     /// List channels and their groups.
     Channels,
-    /// Join a group's voice room.
+    /// Join a channel's voice nets: "Channel/Group" joins or moves to that
+    /// group; "Channel" rejoins the group you are in.
     Join {
-        /// Group id (see `fleetcomms channels`), or "Channel/Group" by name.
-        group: String,
-        /// Monitor without transmitting.
+        /// "Channel/Group", "Channel", or a group id.
+        target: String,
+        /// Also listen to this group (repeat for more), e.g. --monitor Mining.
+        #[arg(long)]
+        monitor: Vec<String>,
+        /// Listen everywhere without transmitting.
         #[arg(long)]
         listen_only: bool,
         /// Use a terminal push-to-talk key instead of the saved bindings (a
@@ -60,6 +75,10 @@ enum Cmd {
     /// Set the push-to-talk button: press any key, mouse button or joystick
     /// button. It then works while the game has focus.
     Bind {
+        /// Which push-to-talk: group (PTT 1, default), command (PTT 2) or
+        /// broadcast (PTT 3).
+        #[arg(long, default_value = "group", value_parser = parse_net)]
+        net: Net,
         /// Keep the current bindings and add this one (any of them talks).
         #[arg(long)]
         add: bool,
@@ -103,8 +122,94 @@ enum Cmd {
         #[arg(long, default_value_t = 48)]
         hours: u32,
     },
-    /// Create a channel with groups (Org admins), e.g. `create-channel "Op Night" "Command net" "Wing Alpha"`.
-    CreateChannel { name: String, groups: Vec<String> },
+    /// Create a channel with groups (Org admins), e.g.
+    /// `create-channel "Op Night" --command-net "Command net" "Wing Alpha"`.
+    CreateChannel {
+        name: String,
+        groups: Vec<String>,
+        /// Also create the channel's command net under this name.
+        #[arg(long)]
+        command_net: Option<String>,
+    },
+    /// Show a channel's groups and who is in them.
+    Roster { channel: String },
+    /// List accounts (Fleet command and Org admins).
+    Users,
+    /// Put someone in a group, or move them (people who run the channel).
+    Assign {
+        channel: String,
+        user: String,
+        group: String,
+    },
+    /// Take someone out of their group, or leave yourself (no user given).
+    Unassign {
+        channel: String,
+        user: Option<String>,
+    },
+    /// Appoint a group lead (they get the command net).
+    Lead {
+        channel: String,
+        user: String,
+        #[arg(long)]
+        remove: bool,
+    },
+    /// Let a Fleet command member run a channel (Org admins).
+    Commander {
+        channel: String,
+        user: String,
+        #[arg(long)]
+        remove: bool,
+    },
+    /// Mute someone in a channel: they can only listen.
+    Mute {
+        channel: String,
+        user: String,
+        #[arg(long)]
+        undo: bool,
+    },
+    /// Remove someone from a channel until they are assigned again.
+    Kick {
+        channel: String,
+        user: String,
+        /// Let them join on their own again.
+        #[arg(long)]
+        undo: bool,
+    },
+    /// Add a group to a channel.
+    AddGroup {
+        channel: String,
+        name: String,
+        /// Make it the channel's command net.
+        #[arg(long)]
+        command_net: bool,
+        #[arg(long)]
+        guests_may_talk: bool,
+    },
+    /// Change or dissolve a group: `group "Op Night/Mining" --lock`.
+    Group {
+        /// "Channel/Group" or a group id.
+        target: String,
+        /// Only people Fleet command assigns may be in it.
+        #[arg(long, conflicts_with = "unlock")]
+        lock: bool,
+        #[arg(long)]
+        unlock: bool,
+        #[arg(long)]
+        rename: Option<String>,
+        /// Whether others in the channel may listen in.
+        #[arg(long)]
+        monitor_allowed: Option<bool>,
+        #[arg(long)]
+        guests_may_talk: Option<bool>,
+        /// Remove the group; its members are unassigned.
+        #[arg(long, conflicts_with_all = ["lock", "unlock", "rename", "monitor_allowed", "guests_may_talk"])]
+        dissolve: bool,
+    },
+    /// Op templates: saved group layouts.
+    Template {
+        #[command(subcommand)]
+        cmd: admin::TemplateCmd,
+    },
     /// Sign out and end this device's session on the server.
     Logout {
         /// Only forget the session on this PC (when the server is unreachable).
@@ -145,20 +250,13 @@ async fn main() -> Result<()> {
             if chans.is_empty() {
                 println!("No channels yet.");
             }
-            for c in chans {
-                println!("{}  ({})", c.name, c.id);
-                for g in c.groups {
-                    let guests = if g.guests_may_talk {
-                        "  [guests may talk]"
-                    } else {
-                        ""
-                    };
-                    println!("  - {}  ({}){guests}", g.name, g.id);
-                }
+            for c in &chans {
+                admin::print_channel(c);
             }
         }
         Cmd::Join {
-            group,
+            target,
+            monitor,
             listen_only,
             ptt,
             no_overlay,
@@ -169,20 +267,36 @@ async fn main() -> Result<()> {
                 config::Config::load()?.overlay.options()?
             };
             let mut api = api::Api::resume().await?;
-            let group_id = resolve_group(&mut api, &group).await?;
+            let (channel, join_group) = if target.starts_with("gr_") || target.contains('/') {
+                let (c, g) = admin::find_channel_group(&mut api, &target).await?;
+                (c, Some(g.id))
+            } else {
+                (admin::find_channel(&mut api, &target).await?, None)
+            };
+            let monitor = monitor
+                .iter()
+                .map(|m| admin::find_group(&channel, m).map(|g| g.id.clone()))
+                .collect::<Result<Vec<_>>>()?;
             voice::join(
                 &mut api,
                 voice::JoinOptions {
-                    group_id,
+                    channel_id: channel.id,
+                    channel_name: channel.name,
+                    join_group,
+                    monitor,
                     listen_only,
                     ptt_key: ptt,
-                    title: group,
                     overlay,
                 },
             )
             .await?;
         }
-        Cmd::Bind { add, show, clear } => bind(add, show, clear).await?,
+        Cmd::Bind {
+            net,
+            add,
+            show,
+            clear,
+        } => bind(net, add, show, clear).await?,
         Cmd::Overlay {
             corner,
             x,
@@ -238,12 +352,20 @@ async fn main() -> Result<()> {
             let inv = api.create_invite(role, hours).await?;
             println!("{}  ({}, valid {hours}h, single use)", inv.code, inv.role);
         }
-        Cmd::CreateChannel { name, groups } => {
+        Cmd::CreateChannel {
+            name,
+            groups,
+            command_net,
+        } => {
             let mut api = api::Api::resume().await?;
             let ch = api.create_channel(&name).await?;
             println!("created channel {} ({})", ch.name, ch.id);
-            for g in groups {
-                match api.create_group(&ch.id, &g, false).await {
+            let groups = command_net
+                .map(|n| (n, GroupKind::Command))
+                .into_iter()
+                .chain(groups.into_iter().map(|n| (n, GroupKind::Squad)));
+            for (g, kind) in groups {
+                match api.create_group(&ch.id, &g, false, kind).await {
                     Ok(gr) => println!("  - {} ({})", gr.name, gr.id),
                     Err(e) => bail!(
                         "group \"{g}\" was not created: {e}. The channel and the groups above exist."
@@ -251,6 +373,82 @@ async fn main() -> Result<()> {
                 }
             }
         }
+        Cmd::Roster { channel } => admin::roster(&mut api::Api::resume().await?, &channel).await?,
+        Cmd::Users => admin::users(&mut api::Api::resume().await?).await?,
+        Cmd::Assign {
+            channel,
+            user,
+            group,
+        } => admin::assign(&mut api::Api::resume().await?, &channel, &user, &group).await?,
+        Cmd::Unassign { channel, user } => {
+            admin::unassign(&mut api::Api::resume().await?, &channel, user.as_deref()).await?
+        }
+        Cmd::Lead {
+            channel,
+            user,
+            remove,
+        } => {
+            let mut api = api::Api::resume().await?;
+            admin::flag(&mut api, "leads", &channel, &user, !remove).await?
+        }
+        Cmd::Commander {
+            channel,
+            user,
+            remove,
+        } => {
+            let mut api = api::Api::resume().await?;
+            admin::flag(&mut api, "commanders", &channel, &user, !remove).await?
+        }
+        Cmd::Mute {
+            channel,
+            user,
+            undo,
+        } => {
+            let mut api = api::Api::resume().await?;
+            admin::flag(&mut api, "mute", &channel, &user, !undo).await?
+        }
+        Cmd::Kick {
+            channel,
+            user,
+            undo,
+        } => {
+            let mut api = api::Api::resume().await?;
+            admin::flag(&mut api, "kick", &channel, &user, !undo).await?
+        }
+        Cmd::AddGroup {
+            channel,
+            name,
+            command_net,
+            guests_may_talk,
+        } => {
+            let mut api = api::Api::resume().await?;
+            admin::add_group(&mut api, &channel, &name, command_net, guests_may_talk).await?
+        }
+        Cmd::Group {
+            target,
+            lock,
+            unlock,
+            rename,
+            monitor_allowed,
+            guests_may_talk,
+            dissolve,
+        } => {
+            let mut api = api::Api::resume().await?;
+            admin::group(
+                &mut api,
+                &target,
+                admin::GroupChange {
+                    lock,
+                    unlock,
+                    rename,
+                    monitor_allowed,
+                    guests_may_talk,
+                    dissolve,
+                },
+            )
+            .await?
+        }
+        Cmd::Template { cmd } => admin::template(&mut api::Api::resume().await?, cmd).await?,
         Cmd::Logout { local } => {
             if local {
                 store::clear_session()?;
@@ -307,26 +505,32 @@ async fn preview(opts: fleetcomms_overlay::Options) -> Result<()> {
     Ok(())
 }
 
-async fn bind(add: bool, show: bool, clear: bool) -> Result<()> {
+async fn bind(net: Net, add: bool, show: bool, clear: bool) -> Result<()> {
     let mut cfg = config::Config::load()?;
-    let mut bindings = cfg.bindings()?;
     if show {
-        if bindings.is_empty() {
+        let all = cfg.all_bindings()?;
+        if all.is_empty() {
             println!("No push-to-talk bindings. Run `fleetcomms bind` to set one.");
         }
-        for b in &bindings {
-            println!("{}  ({b})", b.describe());
+        for (n, b) in &all {
+            println!("{:<9} {}  ({b})", n.to_string(), b.describe());
         }
         return Ok(());
     }
+    let mut bindings = cfg.bindings_for(net)?;
     if clear {
-        cfg.set_bindings(&[]);
+        cfg.set_bindings_for(net, &[]);
         cfg.save()?;
-        println!("Push-to-talk bindings removed. `join` uses the terminal key again.");
+        match net {
+            Net::Primary => {
+                println!("Group push-to-talk removed. `join` uses the terminal key again.")
+            }
+            _ => println!("Push-to-talk for the {net} net removed."),
+        }
         return Ok(());
     }
     println!(
-        "Press the key, mouse button (middle, 4 or 5) or joystick button you want for push-to-talk.\n\
+        "Press the key, mouse button (middle, 4 or 5) or joystick button you want for push-to-talk on the {net} net.\n\
          It is detected even while another window has focus. Esc cancels."
     );
     let got = tokio::task::spawn_blocking(|| {
@@ -346,10 +550,19 @@ async fn bind(add: bool, show: bool, clear: bool) -> Result<()> {
     if !bindings.contains(&b) {
         bindings.push(b);
     }
-    cfg.set_bindings(&bindings);
+    // One button talks on one net.
+    for other in config::PTT_NETS.into_iter().filter(|n| *n != net) {
+        let mut theirs = cfg.bindings_for(other)?;
+        if theirs.contains(&b) {
+            theirs.retain(|x| *x != b);
+            cfg.set_bindings_for(other, &theirs);
+            println!("{} no longer talks on the {other} net.", b.describe());
+        }
+    }
+    cfg.set_bindings_for(net, &bindings);
     cfg.save()?;
     let names: Vec<String> = bindings.iter().map(|b| b.describe()).collect();
-    println!("Push-to-talk: {}", names.join(" or "));
+    println!("Push-to-talk on the {net} net: {}", names.join(" or "));
     Ok(())
 }
 
@@ -358,25 +571,4 @@ fn print_user(u: &fleetcomms_proto::UserInfo) {
     if let Some(fp) = &u.key_fingerprint {
         println!("Device key fingerprint: {fp}");
     }
-}
-
-/// Accept a group id or "Channel/Group" by name (case-insensitive).
-async fn resolve_group(api: &mut api::Api, input: &str) -> Result<String> {
-    if input.starts_with("gr_") {
-        return Ok(input.to_string());
-    }
-    let Some((ch, gr)) = input.split_once('/') else {
-        bail!("give a group id (gr_...) or \"Channel/Group\"");
-    };
-    for c in api.channels().await? {
-        if c.name.eq_ignore_ascii_case(ch.trim())
-            && let Some(g) = c
-                .groups
-                .iter()
-                .find(|g| g.name.eq_ignore_ascii_case(gr.trim()))
-        {
-            return Ok(g.id.clone());
-        }
-    }
-    bail!("no group \"{input}\"; see `fleetcomms channels`")
 }

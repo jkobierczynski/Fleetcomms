@@ -16,6 +16,7 @@ use crossterm::event::{
     PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::{execute, terminal};
+use fleetcomms_proto::Net;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -23,8 +24,8 @@ use tokio::sync::mpsc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Input {
-    TalkStart,
-    TalkStop,
+    TalkStart(Net),
+    TalkStop(Net),
     Quit,
 }
 
@@ -149,9 +150,9 @@ pub fn spawn(key: Option<KeyCode>, tx: mpsc::UnboundedSender<Input>) -> Result<R
             if next != talking {
                 talking = next;
                 let _ = tx.send(if talking {
-                    Input::TalkStart
+                    Input::TalkStart(Net::Primary)
                 } else {
-                    Input::TalkStop
+                    Input::TalkStop(Net::Primary)
                 });
             }
         }
@@ -164,22 +165,54 @@ pub fn spawn(key: Option<KeyCode>, tx: mpsc::UnboundedSender<Input>) -> Result<R
     })
 }
 
-/// Background push-to-talk from the saved bindings: talking while any of them
-/// is held, whichever window has focus.
+/// Background push-to-talk from the saved bindings: talking on a net while
+/// any of its bindings is held, whichever window has focus.
 pub fn spawn_global(
-    bindings: Vec<fleetcomms_input::Binding>,
+    bindings: Vec<(Net, fleetcomms_input::Binding)>,
     tx: mpsc::UnboundedSender<Input>,
 ) -> Result<fleetcomms_input::Listener> {
-    let mut state = fleetcomms_input::AnyHeld::new(bindings.len());
-    fleetcomms_input::listen(bindings, move |edge| {
-        if let Some(talking) = state.apply(edge) {
-            let _ = tx.send(if talking {
-                Input::TalkStart
-            } else {
-                Input::TalkStop
-            });
-        }
-    })
+    let mut nets = PerNet::new(bindings.iter().map(|(n, _)| *n).collect());
+    fleetcomms_input::listen(
+        bindings.into_iter().map(|(_, b)| b).collect(),
+        move |edge| {
+            if let Some(input) = nets.apply(edge) {
+                let _ = tx.send(input);
+            }
+        },
+    )
+}
+
+/// Tracks which bindings are held, per net.
+struct PerNet {
+    /// The net of each binding, by index.
+    nets: Vec<Net>,
+    held: Vec<bool>,
+}
+
+impl PerNet {
+    fn new(nets: Vec<Net>) -> Self {
+        let held = vec![false; nets.len()];
+        Self { nets, held }
+    }
+
+    fn talking(&self, net: Net) -> bool {
+        self.nets
+            .iter()
+            .zip(&self.held)
+            .any(|(n, h)| *n == net && *h)
+    }
+
+    fn apply(&mut self, e: fleetcomms_input::Edge) -> Option<Input> {
+        let net = *self.nets.get(e.index)?;
+        let before = self.talking(net);
+        self.held[e.index] = e.pressed;
+        let after = self.talking(net);
+        (before != after).then_some(if after {
+            Input::TalkStart(net)
+        } else {
+            Input::TalkStop(net)
+        })
+    }
 }
 
 /// The key that leaves the room, given the terminal PTT key.
@@ -205,5 +238,19 @@ mod tests {
         assert_eq!(leave_key(Some(KeyCode::Char('q'))), "Esc");
         assert_eq!(leave_key(Some(KeyCode::Char(' '))), "q");
         assert_eq!(leave_key(None), "q");
+    }
+
+    #[test]
+    fn nets_have_separate_buttons() {
+        use fleetcomms_input::Edge;
+        let mut p = PerNet::new(vec![Net::Primary, Net::Primary, Net::Command]);
+        let e = |index, pressed| Edge { index, pressed };
+        assert_eq!(p.apply(e(0, true)), Some(Input::TalkStart(Net::Primary)));
+        assert_eq!(p.apply(e(1, true)), None);
+        assert_eq!(p.apply(e(2, true)), Some(Input::TalkStart(Net::Command)));
+        assert_eq!(p.apply(e(0, false)), None);
+        assert_eq!(p.apply(e(1, false)), Some(Input::TalkStop(Net::Primary)));
+        assert_eq!(p.apply(e(2, false)), Some(Input::TalkStop(Net::Command)));
+        assert_eq!(p.apply(e(9, true)), None);
     }
 }

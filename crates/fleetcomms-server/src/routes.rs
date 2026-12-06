@@ -3,10 +3,12 @@
 use crate::auth::{AuthUser, verify_device_proof};
 use crate::discord::Membership;
 use crate::error::ApiError;
+use crate::plan::{self, Ctx};
 use crate::{AppState, db, voice};
+use axum::extract::ws::{WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
 use axum::response::{Html, IntoResponse, Redirect, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use fleetcomms_proto::*;
 use serde::Deserialize;
@@ -23,7 +25,19 @@ pub fn router(state: AppState) -> Router {
         .route("/me", get(me))
         .route("/channels", get(list_channels).post(create_channel))
         .route("/channels/{id}/groups", post(create_group))
-        .route("/voice/token", post(voice_token))
+        .route("/channels/{id}/roster", get(roster))
+        .route("/channels/{id}/assign", post(assign))
+        .route("/channels/{id}/members/{user}", delete(unassign))
+        .route("/channels/{id}/leads", post(set_lead))
+        .route("/channels/{id}/commanders", post(set_commander))
+        .route("/channels/{id}/mute", post(mute))
+        .route("/channels/{id}/kick", post(kick))
+        .route("/channels/{id}/apply-template", post(apply_template))
+        .route("/groups/{id}", patch(update_group).delete(delete_group))
+        .route("/users", get(list_users))
+        .route("/templates", get(list_templates).post(save_template))
+        .route("/voice/plan", post(voice_plan))
+        .route("/events", get(events))
         .route("/invites", post(create_invite))
         .route("/admin/audit", get(audit_log))
         .route("/livekit/webhook", post(livekit_webhook))
@@ -382,67 +396,674 @@ async fn create_channel(
     Ok(Json(ch))
 }
 
+/// The caller's place in a channel.
+async fn ctx(s: &AppState, channel_id: &str, user_id: &str) -> ApiResult<Ctx> {
+    if !db::channel_exists(&s.db, channel_id).await? {
+        return Err(ApiError::NotFound("no such channel".into()));
+    }
+    Ctx::load(&s.db, channel_id, user_id)
+        .await?
+        .ok_or(ApiError::Unauthorized)
+}
+
+/// Load the caller's context and require that they run the channel.
+async fn runner(s: &AppState, channel_id: &str, user_id: &str) -> ApiResult<Ctx> {
+    let ctx = ctx(s, channel_id, user_id).await?;
+    if !ctx.runs {
+        return Err(ApiError::Forbidden(
+            "only Org admins and the Fleet command members who run this channel may do that".into(),
+        ));
+    }
+    Ok(ctx)
+}
+
 async fn create_group(
     State(s): State<AppState>,
     AuthUser(c): AuthUser,
     Path(channel_id): Path<String>,
     Json(req): Json<CreateGroupRequest>,
 ) -> ApiResult<Json<Group>> {
-    if !c.role.can_manage_groups() {
-        return Err(ApiError::Forbidden(
-            "only Fleet command and Org admins create groups".into(),
+    let ctx = runner(&s, &channel_id, &c.sub).await?;
+    if req.kind == GroupKind::Command && ctx.command_net().is_some() {
+        return Err(ApiError::Conflict(
+            "this channel already has a command net".into(),
         ));
-    }
-    if !db::channel_exists(&s.db, &channel_id).await? {
-        return Err(ApiError::NotFound("no such channel".into()));
     }
     let g = db::create_group(
         &s.db,
         &channel_id,
         check_name(&req.name)?,
         req.guests_may_talk,
+        req.kind,
     )
     .await?;
     db::audit(
         &s.db,
         &c.sub,
         "group_created",
-        &format!("{} in {channel_id}", g.name),
+        &format!("{} ({:?}) in {channel_id}", g.name, g.kind),
     )
     .await;
+    s.plan_changed(&channel_id);
     Ok(Json(g))
 }
 
-async fn voice_token(
+async fn update_group(
     State(s): State<AppState>,
     AuthUser(c): AuthUser,
-    Json(req): Json<VoiceTokenRequest>,
-) -> ApiResult<Json<VoiceTokenResponse>> {
-    let (group, _channel) = db::get_group(&s.db, &req.group_id)
+    Path(group_id): Path<String>,
+    Json(mut req): Json<UpdateGroupRequest>,
+) -> ApiResult<Json<Group>> {
+    let (_, channel_id) = db::get_group(&s.db, &group_id)
         .await?
         .ok_or_else(|| ApiError::NotFound("no such group".into()))?;
-    let user = db::get_user(&s.db, &c.sub)
+    runner(&s, &channel_id, &c.sub).await?;
+    if let Some(name) = &req.name {
+        req.name = Some(check_name(name)?.to_string());
+    }
+    db::update_group(&s.db, &group_id, &req).await?;
+    let (g, _) = db::get_group(&s.db, &group_id)
         .await?
-        .ok_or(ApiError::Unauthorized)?;
-    let access = voice::access_for(c.role, &group, req.listen_only);
-    let room = voice::room_name(&group.id);
-    let fingerprint = user.device_public_key.as_deref().map(key_fingerprint);
-    let token = s.voice.mint(
-        &voice::Participant {
-            identity: &user.id,
-            name: &user.display_name,
-            role: c.role,
-            key_fingerprint: fingerprint.as_deref(),
-        },
-        &room,
-        access,
-    )?;
-    Ok(Json(VoiceTokenResponse {
-        url: s.voice.url().to_string(),
-        token,
-        room,
-        access,
+        .ok_or_else(|| ApiError::NotFound("no such group".into()))?;
+    db::audit(
+        &s.db,
+        &c.sub,
+        "group_updated",
+        &format!(
+            "{} {}",
+            g.id,
+            serde_json::to_string(&req).unwrap_or_default()
+        ),
+    )
+    .await;
+    // Monitors may have lost access, and guests may have gained or lost talk.
+    if req.monitor_allowed == Some(false) || req.guests_may_talk.is_some() {
+        enforce_room(&s, &channel_id, &voice::room_name(&g.id)).await;
+    }
+    s.plan_changed(&channel_id);
+    Ok(Json(g))
+}
+
+async fn delete_group(
+    State(s): State<AppState>,
+    AuthUser(c): AuthUser,
+    Path(group_id): Path<String>,
+) -> ApiResult<()> {
+    let (g, channel_id) = db::get_group(&s.db, &group_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("no such group".into()))?;
+    runner(&s, &channel_id, &c.sub).await?;
+    let members = db::delete_group(&s.db, &group_id).await?;
+    db::audit(
+        &s.db,
+        &c.sub,
+        "group_dissolved",
+        &format!(
+            "{} in {channel_id}, {} members unassigned",
+            g.name,
+            members.len()
+        ),
+    )
+    .await;
+    s.plan_changed(&channel_id);
+    // Clear the room; anyone in it was assigned there or monitoring it.
+    let voice = s.voice.clone();
+    let room = voice::room_name(&group_id);
+    tokio::spawn(async move {
+        for p in voice.participants(&room).await.unwrap_or_default() {
+            voice.remove_from_room(&room, &p).await;
+        }
+    });
+    Ok(())
+}
+
+// --- Rosters, assignments and moderation ----------------------------------------------
+
+async fn roster(
+    State(s): State<AppState>,
+    AuthUser(c): AuthUser,
+    Path(channel_id): Path<String>,
+) -> ApiResult<Json<Roster>> {
+    let ctx = ctx(&s, &channel_id, &c.sub).await?;
+    if ctx.flags.kicked && !ctx.runs {
+        return Err(ApiError::Forbidden(
+            "you were removed from this channel".into(),
+        ));
+    }
+    Ok(Json(Roster {
+        commanders: db::commanders(&s.db, &channel_id).await?,
+        members: db::roster_members(&s.db, &channel_id).await?,
+        channel: ctx.channel,
     }))
+}
+
+async fn list_users(
+    State(s): State<AppState>,
+    AuthUser(c): AuthUser,
+) -> ApiResult<Json<Vec<UserSummary>>> {
+    if !c.role.can_manage_groups() {
+        return Err(ApiError::Forbidden(
+            "only Fleet command and Org admins list accounts".into(),
+        ));
+    }
+    Ok(Json(db::list_users(&s.db).await?))
+}
+
+async fn target_user(s: &AppState, user_id: &str) -> ApiResult<db::User> {
+    match db::get_user(&s.db, user_id).await? {
+        Some(u) if !u.disabled => Ok(u),
+        _ => Err(ApiError::NotFound("no such account".into())),
+    }
+}
+
+/// Move someone into a group and drop them from the old group's room straight
+/// away; their client gets the new plan over the events socket.
+async fn move_out(s: &AppState, channel_id: &str, user_id: &str, old_group: Option<String>) {
+    s.plan_changed(channel_id);
+    if let Some(old) = old_group {
+        let s = s.clone();
+        let (channel_id, user_id) = (channel_id.to_string(), user_id.to_string());
+        tokio::spawn(async move {
+            enforce_user(&s, &channel_id, &user_id, Some(&voice::room_name(&old))).await;
+        });
+    }
+}
+
+async fn assign(
+    State(s): State<AppState>,
+    AuthUser(c): AuthUser,
+    Path(channel_id): Path<String>,
+    Json(req): Json<AssignRequest>,
+) -> ApiResult<()> {
+    let ctx = runner(&s, &channel_id, &c.sub).await?;
+    let g = ctx
+        .group(&req.group_id)
+        .ok_or_else(|| ApiError::NotFound("no such group in this channel".into()))?;
+    let user = target_user(&s, &req.user_id).await?;
+    let old = db::assign(&s.db, &channel_id, &user.id, &g.id, &c.sub).await?;
+    db::audit(
+        &s.db,
+        &c.sub,
+        "member_assigned",
+        &format!("{} to {} in {channel_id}", user.id, g.name),
+    )
+    .await;
+    move_out(&s, &channel_id, &user.id, old).await;
+    Ok(())
+}
+
+/// Leave a channel, or (for its runners) take someone out of their group.
+async fn unassign(
+    State(s): State<AppState>,
+    AuthUser(c): AuthUser,
+    Path((channel_id, user_id)): Path<(String, String)>,
+) -> ApiResult<()> {
+    if user_id != c.sub {
+        runner(&s, &channel_id, &c.sub).await?;
+    }
+    let old = db::unassign(&s.db, &channel_id, &user_id).await?;
+    db::audit(
+        &s.db,
+        &c.sub,
+        "member_unassigned",
+        &format!("{user_id} in {channel_id}"),
+    )
+    .await;
+    move_out(&s, &channel_id, &user_id, old).await;
+    Ok(())
+}
+
+async fn set_lead(
+    State(s): State<AppState>,
+    AuthUser(c): AuthUser,
+    Path(channel_id): Path<String>,
+    Json(req): Json<UserFlagRequest>,
+) -> ApiResult<()> {
+    runner(&s, &channel_id, &c.sub).await?;
+    if !db::set_lead(&s.db, &channel_id, &req.user_id, req.on).await? {
+        return Err(ApiError::BadRequest(
+            "assign them to a group in this channel first".into(),
+        ));
+    }
+    db::audit(
+        &s.db,
+        &c.sub,
+        if req.on {
+            "lead_appointed"
+        } else {
+            "lead_removed"
+        },
+        &format!("{} in {channel_id}", req.user_id),
+    )
+    .await;
+    s.plan_changed(&channel_id);
+    if !req.on {
+        let s = s.clone();
+        tokio::spawn(async move {
+            enforce_user(&s, &channel_id, &req.user_id, None).await;
+        });
+    }
+    Ok(())
+}
+
+async fn set_commander(
+    State(s): State<AppState>,
+    AuthUser(c): AuthUser,
+    Path(channel_id): Path<String>,
+    Json(req): Json<UserFlagRequest>,
+) -> ApiResult<()> {
+    if c.role != AppRole::OrgAdmin {
+        return Err(ApiError::Forbidden(
+            "only Org admins appoint who runs a channel".into(),
+        ));
+    }
+    if !db::channel_exists(&s.db, &channel_id).await? {
+        return Err(ApiError::NotFound("no such channel".into()));
+    }
+    let user = target_user(&s, &req.user_id).await?;
+    if req.on && user.role < AppRole::FleetCommand {
+        return Err(ApiError::BadRequest(format!(
+            "{} is {}; only Fleet command can run a channel",
+            user.display_name, user.role
+        )));
+    }
+    db::set_commander(&s.db, &channel_id, &user.id, req.on, &c.sub).await?;
+    db::audit(
+        &s.db,
+        &c.sub,
+        if req.on {
+            "commander_appointed"
+        } else {
+            "commander_removed"
+        },
+        &format!("{} in {channel_id}", user.id),
+    )
+    .await;
+    s.plan_changed(&channel_id);
+    if !req.on {
+        let s = s.clone();
+        tokio::spawn(async move {
+            enforce_user(&s, &channel_id, &user.id, None).await;
+        });
+    }
+    Ok(())
+}
+
+/// Runners may moderate anyone but other runners; group leads may moderate
+/// plain members of their own group.
+async fn moderator(s: &AppState, channel_id: &str, caller: &str, target: &str) -> ApiResult<()> {
+    if caller == target {
+        return Err(ApiError::BadRequest(
+            "you cannot do that to yourself".into(),
+        ));
+    }
+    let me = ctx(s, channel_id, caller).await?;
+    let them = ctx(s, channel_id, target).await?;
+    if them.runs {
+        return Err(ApiError::Forbidden(
+            "people who run the channel cannot be muted or kicked here".into(),
+        ));
+    }
+    if me.runs {
+        return Ok(());
+    }
+    let same_group = matches!((me.primary(), them.primary()), (Some(a), Some(b)) if a.id == b.id);
+    if me.standing().is_lead && same_group && !them.standing().is_lead {
+        return Ok(());
+    }
+    Err(ApiError::Forbidden(
+        "only Fleet command, or the lead of their group, may do that".into(),
+    ))
+}
+
+async fn mute(
+    State(s): State<AppState>,
+    AuthUser(c): AuthUser,
+    Path(channel_id): Path<String>,
+    Json(req): Json<UserFlagRequest>,
+) -> ApiResult<()> {
+    moderator(&s, &channel_id, &c.sub, &req.user_id).await?;
+    db::set_muted(&s.db, &channel_id, &req.user_id, req.on).await?;
+    db::audit(
+        &s.db,
+        &c.sub,
+        if req.on { "muted" } else { "unmuted" },
+        &format!("{} in {channel_id}", req.user_id),
+    )
+    .await;
+    s.notify(
+        Some(&req.user_id),
+        ServerEvent::Muted {
+            channel_id: channel_id.clone(),
+            muted: req.on,
+        },
+    );
+    s.plan_changed(&channel_id);
+    if req.on {
+        let s = s.clone();
+        tokio::spawn(async move {
+            enforce_user(&s, &channel_id, &req.user_id, None).await;
+        });
+    }
+    Ok(())
+}
+
+async fn kick(
+    State(s): State<AppState>,
+    AuthUser(c): AuthUser,
+    Path(channel_id): Path<String>,
+    Json(req): Json<UserFlagRequest>,
+) -> ApiResult<()> {
+    moderator(&s, &channel_id, &c.sub, &req.user_id).await?;
+    if !req.on {
+        db::unkick(&s.db, &channel_id, &req.user_id).await?;
+        db::audit(
+            &s.db,
+            &c.sub,
+            "unkicked",
+            &format!("{} in {channel_id}", req.user_id),
+        )
+        .await;
+        return Ok(());
+    }
+    db::kick(&s.db, &channel_id, &req.user_id).await?;
+    db::audit(
+        &s.db,
+        &c.sub,
+        "kicked",
+        &format!("{} from {channel_id}", req.user_id),
+    )
+    .await;
+    s.notify(
+        Some(&req.user_id),
+        ServerEvent::Kicked {
+            channel_id: channel_id.clone(),
+        },
+    );
+    s.plan_changed(&channel_id);
+    let s = s.clone();
+    tokio::spawn(async move {
+        enforce_user(&s, &channel_id, &req.user_id, None).await;
+    });
+    Ok(())
+}
+
+// --- Templates ---------------------------------------------------------------------
+
+async fn list_templates(
+    State(s): State<AppState>,
+    AuthUser(c): AuthUser,
+) -> ApiResult<Json<Vec<Template>>> {
+    if !c.role.can_manage_groups() {
+        return Err(ApiError::Forbidden(
+            "only Fleet command and Org admins use templates".into(),
+        ));
+    }
+    Ok(Json(db::list_templates(&s.db).await?))
+}
+
+async fn save_template(
+    State(s): State<AppState>,
+    AuthUser(c): AuthUser,
+    Json(req): Json<CreateTemplateRequest>,
+) -> ApiResult<Json<Template>> {
+    if !c.role.can_manage_groups() {
+        return Err(ApiError::Forbidden(
+            "only Fleet command and Org admins save templates".into(),
+        ));
+    }
+    let name = check_name(&req.name)?;
+    if req.groups.is_empty() || req.groups.len() > 32 {
+        return Err(ApiError::BadRequest("a template has 1 to 32 groups".into()));
+    }
+    let mut groups = Vec::new();
+    for g in &req.groups {
+        groups.push(TemplateGroup {
+            name: check_name(&g.name)?.to_string(),
+            kind: g.kind,
+        });
+    }
+    if groups
+        .iter()
+        .filter(|g| g.kind == GroupKind::Command)
+        .count()
+        > 1
+    {
+        return Err(ApiError::BadRequest(
+            "a template has at most one command net".into(),
+        ));
+    }
+    let t = db::save_template(&s.db, name, &groups, &c.sub).await?;
+    db::audit(&s.db, &c.sub, "template_saved", &t.name).await;
+    Ok(Json(t))
+}
+
+async fn apply_template(
+    State(s): State<AppState>,
+    AuthUser(c): AuthUser,
+    Path(channel_id): Path<String>,
+    Json(req): Json<ApplyTemplateRequest>,
+) -> ApiResult<Json<Vec<Group>>> {
+    runner(&s, &channel_id, &c.sub).await?;
+    let t = db::get_template(&s.db, &req.template_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("no such template".into()))?;
+    let added = db::apply_template(&s.db, &channel_id, &t.groups).await?;
+    db::audit(
+        &s.db,
+        &c.sub,
+        "template_applied",
+        &format!("{} to {channel_id}, {} groups added", t.name, added.len()),
+    )
+    .await;
+    s.plan_changed(&channel_id);
+    Ok(Json(added))
+}
+
+// --- Voice -----------------------------------------------------------------------------
+
+/// The rooms to be in for one channel, each with its own token: own group,
+/// command net, broadcast net and any monitored groups.
+async fn voice_plan(
+    State(s): State<AppState>,
+    AuthUser(c): AuthUser,
+    Json(req): Json<VoicePlanRequest>,
+) -> ApiResult<Json<VoicePlan>> {
+    let mut ctx = ctx(&s, &req.channel_id, &c.sub).await?;
+    if ctx.flags.kicked && !ctx.runs {
+        return Err(ApiError::Forbidden(
+            "you were removed from this channel; Fleet command can assign you again".into(),
+        ));
+    }
+    if let Some(gid) = &req.join_group
+        && ctx.assignment.as_ref().is_none_or(|a| &a.group_id != gid)
+    {
+        let g = ctx
+            .group(gid)
+            .ok_or_else(|| ApiError::NotFound("no such group in this channel".into()))?;
+        if !ctx.runs {
+            if g.kind == GroupKind::Command {
+                return Err(ApiError::Forbidden(
+                    "the command net is for group leads and Fleet command".into(),
+                ));
+            }
+            if g.locked {
+                return Err(ApiError::Forbidden(format!(
+                    "{} is locked; Fleet command assigns its members",
+                    g.name
+                )));
+            }
+            if ctx
+                .assignment
+                .as_ref()
+                .is_some_and(|a| a.assigned_by != c.sub)
+            {
+                return Err(ApiError::Forbidden(
+                    "Fleet command put you in your group; ask them to move you".into(),
+                ));
+            }
+        }
+        let name = g.name.clone();
+        let old = db::assign(&s.db, &req.channel_id, &c.sub, gid, &c.sub).await?;
+        db::audit(
+            &s.db,
+            &c.sub,
+            "joined_group",
+            &format!("{name} in {}", req.channel_id),
+        )
+        .await;
+        move_out(&s, &req.channel_id, &c.sub, old).await;
+        ctx = Ctx::load(&s.db, &req.channel_id, &c.sub)
+            .await?
+            .ok_or(ApiError::Unauthorized)?;
+    }
+    if !ctx.present() {
+        return Err(ApiError::BadRequest(
+            "pick a group to join in this channel".into(),
+        ));
+    }
+
+    let mut nets = ctx.base_nets();
+    for gid in &req.monitor {
+        if nets.iter().any(|n| &n.id == gid) {
+            continue;
+        }
+        let name = ctx.group(gid).map(|g| g.name.clone());
+        let Some(n) = ctx.monitor(gid) else {
+            return Err(ApiError::Forbidden(match name {
+                Some(name) => format!("you may not monitor {name}"),
+                None => "no such group in this channel".into(),
+            }));
+        };
+        nets.push(n);
+    }
+
+    let fingerprint = ctx.user.device_public_key.as_deref().map(key_fingerprint);
+    let who = voice::Participant {
+        identity: &ctx.user.id,
+        name: &ctx.user.display_name,
+        role: ctx.user.role,
+        key_fingerprint: fingerprint.as_deref(),
+    };
+    let mut grants = Vec::new();
+    for n in nets {
+        let access = if req.listen_only {
+            VoiceAccess::Listen
+        } else {
+            n.access
+        };
+        grants.push(NetGrant {
+            token: s.voice.mint(&who, &n.room, access)?,
+            net: n.net,
+            id: n.id,
+            name: n.name,
+            room: n.room,
+            access,
+        });
+    }
+    Ok(Json(VoicePlan {
+        url: s.voice.url().to_string(),
+        channel: ctx.channel.id,
+        grants,
+    }))
+}
+
+/// Bring one person in line with their plan in a channel's rooms: remove them
+/// where they may not be, and stop them talking where they may only listen.
+/// `extra_room` is checked too (a group they just left).
+async fn enforce_user(s: &AppState, channel_id: &str, user_id: &str, extra_room: Option<&str>) {
+    let Ok(Some(ctx)) = Ctx::load(&s.db, channel_id, user_id).await else {
+        return;
+    };
+    let mut rooms = plan::rooms_of(&ctx.channel);
+    rooms.extend(extra_room.map(str::to_string));
+    for room in rooms {
+        if let Err(e) = enforce_in_room(s, &ctx, &room, user_id).await {
+            tracing::debug!(error = %e, user_id, room, "enforce");
+        }
+    }
+}
+
+/// Bring everyone in one room in line with their plan.
+async fn enforce_room(s: &AppState, channel_id: &str, room: &str) {
+    let s = s.clone();
+    let (channel_id, room) = (channel_id.to_string(), room.to_string());
+    tokio::spawn(async move {
+        for identity in s.voice.participants(&room).await.unwrap_or_default() {
+            if let Ok(Some(ctx)) = Ctx::load(&s.db, &channel_id, &identity).await
+                && let Err(e) = enforce_in_room(&s, &ctx, &room, &identity).await
+            {
+                tracing::debug!(error = %e, identity, room, "enforce");
+            }
+        }
+    });
+}
+
+async fn enforce_in_room(
+    s: &AppState,
+    ctx: &Ctx,
+    room: &str,
+    identity: &str,
+) -> anyhow::Result<()> {
+    let Some(r) = voice::RoomRef::parse(room) else {
+        return Ok(());
+    };
+    match ctx.room_access(&r) {
+        None => s.voice.try_remove_from_room(room, identity).await,
+        Some(VoiceAccess::Listen) => s.voice.set_can_publish(room, identity, false).await,
+        Some(VoiceAccess::Talk) => Ok(()),
+    }
+}
+
+// --- Events --------------------------------------------------------------------------
+
+/// `GET /events`: a WebSocket that pushes [`ServerEvent`]s as JSON text frames.
+/// Closes when the session ends.
+async fn events(
+    State(s): State<AppState>,
+    AuthUser(c): AuthUser,
+    ws: WebSocketUpgrade,
+) -> Response {
+    ws.on_upgrade(move |socket| event_stream(s, c, socket))
+}
+
+async fn event_stream(s: AppState, c: crate::auth::Claims, mut socket: WebSocket) {
+    use axum::extract::ws::Message;
+    use tokio::sync::broadcast::error::RecvError;
+    let mut rx = s.events.subscribe();
+    let mut check = tokio::time::interval(std::time::Duration::from_secs(30));
+    loop {
+        tokio::select! {
+            ev = rx.recv() => match ev {
+                Ok((to, ev)) => {
+                    if to.as_deref().is_some_and(|to| to != c.sub) {
+                        continue;
+                    }
+                    let Ok(text) = serde_json::to_string(&ev) else { continue };
+                    if socket.send(Message::Text(text.into())).await.is_err() {
+                        return;
+                    }
+                }
+                // Fell behind: the client cannot know what it missed, so make it re-plan.
+                Err(RecvError::Lagged(_)) => {
+                    let _ = socket.send(Message::Close(None)).await;
+                    return;
+                }
+                Err(RecvError::Closed) => return,
+            },
+            msg = socket.recv() => match msg {
+                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return,
+                Some(Ok(_)) => {}
+            },
+            _ = check.tick() => {
+                // Revoked sessions and role changes end the stream.
+                if !matches!(db::active_session_role(&s.db, &c.sid).await, Ok(Some(r)) if r == c.role) {
+                    let _ = socket.send(Message::Close(None)).await;
+                    return;
+                }
+            }
+        }
+    }
 }
 
 // --- Invites and admin -------------------------------------------------------------
@@ -496,9 +1117,10 @@ async fn audit_log(
     ))
 }
 
-/// LiveKit calls this for room events. A grant minted before someone lost access
-/// stays valid until it expires, so when a disabled or unknown account joins a
-/// room, remove it straight away.
+/// LiveKit calls this for room events. A grant stays valid until it expires
+/// (two minutes), so it can outlive a removal, a move, a kick or a mute. When
+/// someone joins a room, check them against what they may do there now:
+/// remove them, or stop them talking.
 async fn livekit_webhook(
     State(s): State<AppState>,
     headers: axum::http::HeaderMap,
@@ -518,21 +1140,43 @@ async fn livekit_webhook(
     let (Some(room), Some(p)) = (event.room, event.participant) else {
         return Ok(());
     };
-    let allowed = matches!(db::get_user(&s.db, &p.identity).await?, Some(u) if !u.disabled);
-    if !allowed {
-        tracing::warn!(identity = %p.identity, room = %room.name, "removed account joined a room; removing it");
-        // Answer with an error if LiveKit refuses, so the failure is visible and
-        // LiveKit's webhook retry gets another go.
-        s.voice
-            .try_remove_from_room(&room.name, &p.identity)
-            .await?;
-        db::audit(
-            &s.db,
-            "livekit",
-            "removed_from_room",
-            &format!("{} from {}", p.identity, room.name),
-        )
-        .await;
+    let room_ref = voice::RoomRef::parse(&room.name);
+    let channel = match &room_ref {
+        Some(r) => plan::channel_of_room(&s.db, r).await?,
+        None => None,
+    };
+    let ctx = match &channel {
+        Some(ch) => Ctx::load(&s.db, ch, &p.identity).await?,
+        None => None,
+    };
+    let allowed = match (&ctx, &room_ref) {
+        (Some(ctx), Some(r)) if !(ctx.flags.kicked && !ctx.runs) => ctx.room_access(r),
+        _ => None,
+    };
+    let can_publish = p.permission.as_ref().is_some_and(|p| p.can_publish);
+    match allowed {
+        None => {
+            tracing::warn!(identity = %p.identity, room = %room.name, "joined a room they may not be in; removing");
+            // Answer with an error if LiveKit refuses, so the failure is visible and
+            // LiveKit's webhook retry gets another go.
+            s.voice
+                .try_remove_from_room(&room.name, &p.identity)
+                .await?;
+            db::audit(
+                &s.db,
+                "livekit",
+                "removed_from_room",
+                &format!("{} from {}", p.identity, room.name),
+            )
+            .await;
+        }
+        Some(VoiceAccess::Listen) if can_publish => {
+            tracing::warn!(identity = %p.identity, room = %room.name, "joined with talk rights they no longer have; making listen-only");
+            s.voice
+                .set_can_publish(&room.name, &p.identity, false)
+                .await?;
+        }
+        Some(_) => {}
     }
     Ok(())
 }

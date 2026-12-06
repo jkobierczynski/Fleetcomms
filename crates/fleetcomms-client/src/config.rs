@@ -3,6 +3,7 @@
 
 use anyhow::{Context, Result};
 use fleetcomms_input::Binding;
+use fleetcomms_proto::Net;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -96,10 +97,38 @@ impl OverlaySettings {
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Ptt {
-    /// Any of these held means talking, e.g. "hid:3344:0194:37" or "key:0x14".
+    /// PTT 1, own group. Any of these held means talking, e.g.
+    /// "hid:3344:0194:37" or "key:0x14".
     #[serde(default)]
     pub bindings: Vec<String>,
+    /// PTT 2, the command net (group leads and Fleet command).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub command: Vec<String>,
+    /// PTT 3, broadcast to every group in the channel (Fleet command).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub broadcast: Vec<String>,
 }
+
+impl Ptt {
+    fn list(&self, net: Net) -> &Vec<String> {
+        match net {
+            Net::Command => &self.command,
+            Net::Broadcast => &self.broadcast,
+            Net::Primary | Net::Monitor => &self.bindings,
+        }
+    }
+
+    fn list_mut(&mut self, net: Net) -> &mut Vec<String> {
+        match net {
+            Net::Command => &mut self.command,
+            Net::Broadcast => &mut self.broadcast,
+            Net::Primary | Net::Monitor => &mut self.bindings,
+        }
+    }
+}
+
+/// The nets that have their own push-to-talk.
+pub const PTT_NETS: [Net; 3] = [Net::Primary, Net::Command, Net::Broadcast];
 
 impl Config {
     fn path() -> Result<std::path::PathBuf> {
@@ -124,10 +153,21 @@ impl Config {
             .with_context(|| format!("writing {}", path.display()))
     }
 
-    /// The saved bindings, parsed; duplicates are dropped.
-    pub fn bindings(&self) -> Result<Vec<Binding>> {
+    /// Every saved binding with the net it talks on.
+    pub fn all_bindings(&self) -> Result<Vec<(Net, Binding)>> {
+        let mut out = Vec::new();
+        for net in PTT_NETS {
+            for b in self.bindings_for(net)? {
+                out.push((net, b));
+            }
+        }
+        Ok(out)
+    }
+
+    /// The saved bindings for one net, parsed; duplicates are dropped.
+    pub fn bindings_for(&self, net: Net) -> Result<Vec<Binding>> {
         let mut out: Vec<Binding> = Vec::new();
-        for s in &self.ptt.bindings {
+        for s in self.ptt.list(net) {
             let b: Binding = s
                 .parse()
                 .with_context(|| format!("bad push-to-talk binding in client.toml: `{s}`"))?;
@@ -138,8 +178,8 @@ impl Config {
         Ok(out)
     }
 
-    pub fn set_bindings(&mut self, bindings: &[Binding]) {
-        self.ptt.bindings = bindings.iter().map(ToString::to_string).collect();
+    pub fn set_bindings_for(&mut self, net: Net, bindings: &[Binding]) {
+        *self.ptt.list_mut(net) = bindings.iter().map(ToString::to_string).collect();
     }
 }
 
@@ -158,12 +198,22 @@ mod tests {
                 button: 37,
             },
         ];
-        c.set_bindings(&b);
+        c.set_bindings_for(Net::Primary, &b);
         let text = toml::to_string_pretty(&c).unwrap();
         let back: Config = toml::from_str(&text).unwrap();
-        assert_eq!(back.bindings().unwrap(), b);
+        assert_eq!(back.bindings_for(Net::Primary).unwrap(), b);
+        c.set_bindings_for(Net::Command, &[Binding::Mouse(4)]);
+        let back: Config = toml::from_str(&toml::to_string_pretty(&c).unwrap()).unwrap();
+        assert_eq!(
+            back.all_bindings().unwrap(),
+            vec![
+                (Net::Primary, b[0]),
+                (Net::Primary, b[1]),
+                (Net::Command, Binding::Mouse(4))
+            ]
+        );
         let empty: Config = toml::from_str("").unwrap();
-        assert!(empty.bindings().unwrap().is_empty());
+        assert!(empty.all_bindings().unwrap().is_empty());
         assert!(empty.overlay.options().unwrap().is_some());
         let off: Config = toml::from_str("[overlay]\nenabled = false").unwrap();
         assert!(off.overlay.options().unwrap().is_none());

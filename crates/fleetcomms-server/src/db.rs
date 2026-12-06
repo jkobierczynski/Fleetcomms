@@ -2,7 +2,10 @@
 //! stored only as SHA-256 hashes.
 
 use anyhow::Result;
-use fleetcomms_proto::{AppRole, Channel, Group, key_fingerprint};
+use fleetcomms_proto::{
+    AppRole, Channel, Group, GroupKind, Member, Template, TemplateGroup, UpdateGroupRequest,
+    UserSummary, key_fingerprint,
+};
 use rand::RngCore;
 use sha2::{Digest, Sha256};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
@@ -559,14 +562,50 @@ pub async fn redeem_invite(
 
 // --- channels and groups ------------------------------------------------------
 
+const GROUP_COLS: &str = "id, channel_id, name, guests_may_talk, kind, locked, monitor_allowed";
+
+fn row_to_group(g: &sqlx::sqlite::SqliteRow) -> Result<Group> {
+    let kind: String = g.try_get("kind")?;
+    Ok(Group {
+        id: g.try_get("id")?,
+        name: g.try_get("name")?,
+        guests_may_talk: g.try_get::<i64, _>("guests_may_talk")? != 0,
+        kind: match kind.as_str() {
+            "command" => GroupKind::Command,
+            _ => GroupKind::Squad,
+        },
+        locked: g.try_get::<i64, _>("locked")? != 0,
+        monitor_allowed: g.try_get::<i64, _>("monitor_allowed")? != 0,
+    })
+}
+
+fn kind_str(kind: GroupKind) -> &'static str {
+    match kind {
+        GroupKind::Squad => "squad",
+        GroupKind::Command => "command",
+    }
+}
+
+fn new_group_id() -> String {
+    format!("gr_{}", &uuid::Uuid::new_v4().simple().to_string()[..12])
+}
+
+/// Whether a database error is a UNIQUE constraint (duplicate name, second command net).
+pub fn is_unique_violation(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<sqlx::Error>()
+        .and_then(|e| e.as_database_error())
+        .is_some_and(|e| e.is_unique_violation())
+}
+
 pub async fn list_channels(db: &Db) -> Result<Vec<Channel>> {
     let chans = sqlx::query("SELECT id, name FROM channels ORDER BY created_at")
         .fetch_all(db)
         .await?;
-    let groups =
-        sqlx::query("SELECT id, channel_id, name, guests_may_talk FROM groups ORDER BY created_at")
-            .fetch_all(db)
-            .await?;
+    let groups = sqlx::query(&format!(
+        "SELECT {GROUP_COLS} FROM groups ORDER BY kind = 'squad', created_at, name"
+    ))
+    .fetch_all(db)
+    .await?;
     let mut out = Vec::new();
     for c in chans {
         let cid: String = c.try_get("id")?;
@@ -575,11 +614,7 @@ pub async fn list_channels(db: &Db) -> Result<Vec<Channel>> {
             .iter()
             .filter(|g| g.get::<String, _>("channel_id") == cid)
         {
-            gs.push(Group {
-                id: g.try_get("id")?,
-                name: g.try_get("name")?,
-                guests_may_talk: g.try_get::<i64, _>("guests_may_talk")? != 0,
-            });
+            gs.push(row_to_group(g)?);
         }
         out.push(Channel {
             id: cid,
@@ -590,47 +625,48 @@ pub async fn list_channels(db: &Db) -> Result<Vec<Channel>> {
     Ok(out)
 }
 
+pub async fn get_channel(db: &Db, channel_id: &str) -> Result<Option<Channel>> {
+    let Some(c) = sqlx::query("SELECT id, name FROM channels WHERE id = ?")
+        .bind(channel_id)
+        .fetch_optional(db)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let groups = sqlx::query(&format!(
+        "SELECT {GROUP_COLS} FROM groups WHERE channel_id = ? ORDER BY kind = 'squad', created_at, name"
+    ))
+    .bind(channel_id)
+    .fetch_all(db)
+    .await?;
+    Ok(Some(Channel {
+        id: c.try_get("id")?,
+        name: c.try_get("name")?,
+        groups: groups.iter().map(row_to_group).collect::<Result<_>>()?,
+    }))
+}
+
 pub async fn create_channel(db: &Db, name: &str) -> Result<Channel> {
+    create_channel_with_groups(db, name, &[]).await
+}
+
+/// Create a channel and its groups together: all or nothing.
+pub async fn create_channel_with_groups(
+    db: &Db,
+    name: &str,
+    groups: &[TemplateGroup],
+) -> Result<Channel> {
+    let mut tx = db.begin().await?;
     let id = format!("ch_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
     sqlx::query("INSERT INTO channels (id, name, created_at) VALUES (?, ?, ?)")
         .bind(&id)
         .bind(name)
         .bind(now())
-        .execute(db)
-        .await?;
-    Ok(Channel {
-        id,
-        name: name.to_string(),
-        groups: vec![],
-    })
-}
-
-/// Create a channel and its groups together: all or nothing.
-pub async fn create_channel_with_groups(db: &Db, name: &str, groups: &[String]) -> Result<Channel> {
-    let mut tx = db.begin().await?;
-    let id = format!("ch_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
-    let t = now();
-    sqlx::query("INSERT INTO channels (id, name, created_at) VALUES (?, ?, ?)")
-        .bind(&id)
-        .bind(name)
-        .bind(t)
         .execute(&mut *tx)
         .await?;
     let mut out = Vec::new();
     for g in groups {
-        let gid = format!("gr_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
-        sqlx::query("INSERT INTO groups (id, channel_id, name, guests_may_talk, created_at) VALUES (?, ?, ?, 0, ?)")
-            .bind(&gid)
-            .bind(&id)
-            .bind(g)
-            .bind(t)
-            .execute(&mut *tx)
-            .await?;
-        out.push(Group {
-            id: gid,
-            name: g.clone(),
-            guests_may_talk: false,
-        });
+        out.push(insert_group(&mut tx, &id, &g.name, false, g.kind).await?);
     }
     tx.commit().await?;
     Ok(Channel {
@@ -640,44 +676,116 @@ pub async fn create_channel_with_groups(db: &Db, name: &str, groups: &[String]) 
     })
 }
 
+async fn insert_group(
+    conn: &mut sqlx::SqliteConnection,
+    channel_id: &str,
+    name: &str,
+    guests_may_talk: bool,
+    kind: GroupKind,
+) -> Result<Group> {
+    let id = new_group_id();
+    sqlx::query(
+        "INSERT INTO groups (id, channel_id, name, guests_may_talk, kind, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&id)
+    .bind(channel_id)
+    .bind(name)
+    .bind(guests_may_talk as i64)
+    .bind(kind_str(kind))
+    .bind(now())
+    .execute(&mut *conn)
+    .await?;
+    Ok(Group {
+        id,
+        name: name.to_string(),
+        guests_may_talk,
+        kind,
+        locked: false,
+        monitor_allowed: true,
+    })
+}
+
 pub async fn create_group(
     db: &Db,
     channel_id: &str,
     name: &str,
     guests_may_talk: bool,
+    kind: GroupKind,
 ) -> Result<Group> {
-    let id = format!("gr_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
-    sqlx::query("INSERT INTO groups (id, channel_id, name, guests_may_talk, created_at) VALUES (?, ?, ?, ?, ?)")
-        .bind(&id)
+    let mut conn = db.acquire().await?;
+    insert_group(&mut conn, channel_id, name, guests_may_talk, kind).await
+}
+
+/// Add the template's groups that the channel does not have yet (by name).
+/// A command net is skipped when the channel already has one. Returns the new groups.
+pub async fn apply_template(
+    db: &Db,
+    channel_id: &str,
+    groups: &[TemplateGroup],
+) -> Result<Vec<Group>> {
+    let mut tx = db.begin().await?;
+    let mut out = Vec::new();
+    for g in groups {
+        let exists = sqlx::query(
+            "SELECT 1 FROM groups WHERE channel_id = ?1 AND (name = ?2 OR (?3 = 'command' AND kind = 'command'))",
+        )
         .bind(channel_id)
-        .bind(name)
-        .bind(guests_may_talk as i64)
-        .bind(now())
-        .execute(db)
-        .await?;
-    Ok(Group {
-        id,
-        name: name.to_string(),
-        guests_may_talk,
-    })
+        .bind(&g.name)
+        .bind(kind_str(g.kind))
+        .fetch_optional(&mut *tx)
+        .await?
+        .is_some();
+        if !exists {
+            out.push(insert_group(&mut tx, channel_id, &g.name, false, g.kind).await?);
+        }
+    }
+    tx.commit().await?;
+    Ok(out)
 }
 
 pub async fn get_group(db: &Db, group_id: &str) -> Result<Option<(Group, String)>> {
-    let row = sqlx::query("SELECT id, channel_id, name, guests_may_talk FROM groups WHERE id = ?")
+    let row = sqlx::query(&format!("SELECT {GROUP_COLS} FROM groups WHERE id = ?"))
         .bind(group_id)
         .fetch_optional(db)
         .await?;
     Ok(match row {
-        Some(g) => Some((
-            Group {
-                id: g.try_get("id")?,
-                name: g.try_get("name")?,
-                guests_may_talk: g.try_get::<i64, _>("guests_may_talk")? != 0,
-            },
-            g.try_get("channel_id")?,
-        )),
+        Some(g) => Some((row_to_group(&g)?, g.try_get("channel_id")?)),
         None => None,
     })
+}
+
+pub async fn update_group(db: &Db, group_id: &str, req: &UpdateGroupRequest) -> Result<()> {
+    sqlx::query(
+        "UPDATE groups SET name = COALESCE(?2, name),
+             locked = COALESCE(?3, locked),
+             monitor_allowed = COALESCE(?4, monitor_allowed),
+             guests_may_talk = COALESCE(?5, guests_may_talk)
+         WHERE id = ?1",
+    )
+    .bind(group_id)
+    .bind(req.name.as_deref())
+    .bind(req.locked.map(|b| b as i64))
+    .bind(req.monitor_allowed.map(|b| b as i64))
+    .bind(req.guests_may_talk.map(|b| b as i64))
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Dissolve a group; its members lose their assignment. Returns their user ids.
+pub async fn delete_group(db: &Db, group_id: &str) -> Result<Vec<String>> {
+    let mut tx = db.begin().await?;
+    let rows = sqlx::query("DELETE FROM assignments WHERE group_id = ? RETURNING user_id")
+        .bind(group_id)
+        .fetch_all(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM groups WHERE id = ?")
+        .bind(group_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    rows.iter().map(|r| Ok(r.try_get("user_id")?)).collect()
 }
 
 pub async fn channel_exists(db: &Db, channel_id: &str) -> Result<bool> {
@@ -686,6 +794,311 @@ pub async fn channel_exists(db: &Db, channel_id: &str) -> Result<bool> {
         .fetch_optional(db)
         .await?
         .is_some())
+}
+
+// --- who runs a channel, who is where ------------------------------------------
+
+pub async fn is_commander(db: &Db, channel_id: &str, user_id: &str) -> Result<bool> {
+    Ok(
+        sqlx::query("SELECT 1 FROM channel_commanders WHERE channel_id = ? AND user_id = ?")
+            .bind(channel_id)
+            .bind(user_id)
+            .fetch_optional(db)
+            .await?
+            .is_some(),
+    )
+}
+
+pub async fn set_commander(
+    db: &Db,
+    channel_id: &str,
+    user_id: &str,
+    on: bool,
+    by: &str,
+) -> Result<()> {
+    if on {
+        sqlx::query(
+            "INSERT OR IGNORE INTO channel_commanders (channel_id, user_id, appointed_by, appointed_at)
+             VALUES (?, ?, ?, ?)",
+        )
+        .bind(channel_id)
+        .bind(user_id)
+        .bind(by)
+        .bind(now())
+        .execute(db)
+        .await?;
+    } else {
+        sqlx::query("DELETE FROM channel_commanders WHERE channel_id = ? AND user_id = ?")
+            .bind(channel_id)
+            .bind(user_id)
+            .execute(db)
+            .await?;
+    }
+    Ok(())
+}
+
+pub async fn commanders(db: &Db, channel_id: &str) -> Result<Vec<String>> {
+    let rows = sqlx::query(
+        "SELECT user_id FROM channel_commanders WHERE channel_id = ? ORDER BY appointed_at",
+    )
+    .bind(channel_id)
+    .fetch_all(db)
+    .await?;
+    rows.iter().map(|r| Ok(r.try_get("user_id")?)).collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Assignment {
+    pub group_id: String,
+    pub is_lead: bool,
+    pub assigned_by: String,
+}
+
+pub async fn assignment(db: &Db, channel_id: &str, user_id: &str) -> Result<Option<Assignment>> {
+    let row = sqlx::query(
+        "SELECT group_id, is_lead, assigned_by FROM assignments WHERE channel_id = ? AND user_id = ?",
+    )
+    .bind(channel_id)
+    .bind(user_id)
+    .fetch_optional(db)
+    .await?;
+    Ok(match row {
+        Some(r) => Some(Assignment {
+            group_id: r.try_get("group_id")?,
+            is_lead: r.try_get::<i64, _>("is_lead")? != 0,
+            assigned_by: r.try_get("assigned_by")?,
+        }),
+        None => None,
+    })
+}
+
+/// Put a user in a group of the channel, replacing their earlier group there.
+/// A move drops the lead flag. Assigning someone else lifts a kick.
+/// Returns the group they were in before, if it was a different one.
+pub async fn assign(
+    db: &Db,
+    channel_id: &str,
+    user_id: &str,
+    group_id: &str,
+    by: &str,
+) -> Result<Option<String>> {
+    let mut tx = db.begin().await?;
+    let before: Option<String> =
+        sqlx::query("SELECT group_id FROM assignments WHERE channel_id = ? AND user_id = ?")
+            .bind(channel_id)
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .map(|r| r.try_get("group_id"))
+            .transpose()?;
+    if before.as_deref() != Some(group_id) {
+        sqlx::query(
+            "INSERT INTO assignments (user_id, channel_id, group_id, is_lead, assigned_by, assigned_at)
+             VALUES (?1, ?2, ?3, 0, ?4, ?5)
+             ON CONFLICT (user_id, channel_id) DO UPDATE SET
+                 group_id = ?3, is_lead = 0, assigned_by = ?4, assigned_at = ?5",
+        )
+        .bind(user_id)
+        .bind(channel_id)
+        .bind(group_id)
+        .bind(by)
+        .bind(now())
+        .execute(&mut *tx)
+        .await?;
+    }
+    if by != user_id {
+        sqlx::query("UPDATE channel_flags SET kicked = 0 WHERE channel_id = ? AND user_id = ?")
+            .bind(channel_id)
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(before.filter(|b| b != group_id))
+}
+
+/// Remove a user's assignment in a channel. Returns the group they were in.
+pub async fn unassign(db: &Db, channel_id: &str, user_id: &str) -> Result<Option<String>> {
+    let row = sqlx::query(
+        "DELETE FROM assignments WHERE channel_id = ? AND user_id = ? RETURNING group_id",
+    )
+    .bind(channel_id)
+    .bind(user_id)
+    .fetch_optional(db)
+    .await?;
+    Ok(row.map(|r| r.try_get("group_id")).transpose()?)
+}
+
+/// Appoint or remove a group lead. Returns false if the user has no assignment.
+pub async fn set_lead(db: &Db, channel_id: &str, user_id: &str, on: bool) -> Result<bool> {
+    let res =
+        sqlx::query("UPDATE assignments SET is_lead = ? WHERE channel_id = ? AND user_id = ?")
+            .bind(on as i64)
+            .bind(channel_id)
+            .bind(user_id)
+            .execute(db)
+            .await?;
+    Ok(res.rows_affected() == 1)
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Flags {
+    pub muted: bool,
+    pub kicked: bool,
+}
+
+pub async fn flags(db: &Db, channel_id: &str, user_id: &str) -> Result<Flags> {
+    let row =
+        sqlx::query("SELECT muted, kicked FROM channel_flags WHERE channel_id = ? AND user_id = ?")
+            .bind(channel_id)
+            .bind(user_id)
+            .fetch_optional(db)
+            .await?;
+    Ok(match row {
+        Some(r) => Flags {
+            muted: r.try_get::<i64, _>("muted")? != 0,
+            kicked: r.try_get::<i64, _>("kicked")? != 0,
+        },
+        None => Flags::default(),
+    })
+}
+
+pub async fn set_muted(db: &Db, channel_id: &str, user_id: &str, muted: bool) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO channel_flags (channel_id, user_id, muted) VALUES (?1, ?2, ?3)
+         ON CONFLICT (channel_id, user_id) DO UPDATE SET muted = ?3",
+    )
+    .bind(channel_id)
+    .bind(user_id)
+    .bind(muted as i64)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Kick: drop the assignment and block self-joins. Returns the group they were in.
+pub async fn kick(db: &Db, channel_id: &str, user_id: &str) -> Result<Option<String>> {
+    let mut tx = db.begin().await?;
+    let row = sqlx::query(
+        "DELETE FROM assignments WHERE channel_id = ? AND user_id = ? RETURNING group_id",
+    )
+    .bind(channel_id)
+    .bind(user_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO channel_flags (channel_id, user_id, kicked) VALUES (?1, ?2, 1)
+         ON CONFLICT (channel_id, user_id) DO UPDATE SET kicked = 1",
+    )
+    .bind(channel_id)
+    .bind(user_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(row.map(|r| r.try_get("group_id")).transpose()?)
+}
+
+pub async fn unkick(db: &Db, channel_id: &str, user_id: &str) -> Result<()> {
+    sqlx::query("UPDATE channel_flags SET kicked = 0 WHERE channel_id = ? AND user_id = ?")
+        .bind(channel_id)
+        .bind(user_id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+pub async fn roster_members(db: &Db, channel_id: &str) -> Result<Vec<Member>> {
+    let rows = sqlx::query(
+        "SELECT a.user_id, u.display_name, u.role, a.group_id, a.is_lead
+         FROM assignments a JOIN users u ON u.id = a.user_id
+         WHERE a.channel_id = ? AND u.disabled = 0
+         ORDER BY a.is_lead DESC, u.display_name COLLATE NOCASE",
+    )
+    .bind(channel_id)
+    .fetch_all(db)
+    .await?;
+    rows.iter()
+        .map(|r| {
+            Ok(Member {
+                user_id: r.try_get("user_id")?,
+                display_name: r.try_get("display_name")?,
+                role: r
+                    .try_get::<String, _>("role")?
+                    .parse()
+                    .map_err(anyhow::Error::msg)?,
+                group_id: r.try_get("group_id")?,
+                is_lead: r.try_get::<i64, _>("is_lead")? != 0,
+            })
+        })
+        .collect()
+}
+
+pub async fn list_users(db: &Db) -> Result<Vec<UserSummary>> {
+    let rows = sqlx::query(
+        "SELECT id, display_name, role FROM users WHERE disabled = 0 ORDER BY display_name COLLATE NOCASE",
+    )
+    .fetch_all(db)
+    .await?;
+    rows.iter()
+        .map(|r| {
+            Ok(UserSummary {
+                id: r.try_get("id")?,
+                display_name: r.try_get("display_name")?,
+                role: r
+                    .try_get::<String, _>("role")?
+                    .parse()
+                    .map_err(anyhow::Error::msg)?,
+            })
+        })
+        .collect()
+}
+
+// --- templates ------------------------------------------------------------------
+
+pub async fn list_templates(db: &Db) -> Result<Vec<Template>> {
+    let rows = sqlx::query("SELECT id, name, groups FROM templates ORDER BY name COLLATE NOCASE")
+        .fetch_all(db)
+        .await?;
+    rows.iter().map(row_to_template).collect()
+}
+
+fn row_to_template(r: &sqlx::sqlite::SqliteRow) -> Result<Template> {
+    Ok(Template {
+        id: r.try_get("id")?,
+        name: r.try_get("name")?,
+        groups: serde_json::from_str(&r.try_get::<String, _>("groups")?)?,
+    })
+}
+
+pub async fn get_template(db: &Db, id: &str) -> Result<Option<Template>> {
+    let row = sqlx::query("SELECT id, name, groups FROM templates WHERE id = ?")
+        .bind(id)
+        .fetch_optional(db)
+        .await?;
+    row.as_ref().map(row_to_template).transpose()
+}
+
+/// Save a template, replacing one with the same name.
+pub async fn save_template(
+    db: &Db,
+    name: &str,
+    groups: &[TemplateGroup],
+    by: &str,
+) -> Result<Template> {
+    let id = format!("tp_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+    let row = sqlx::query(
+        "INSERT INTO templates (id, name, groups, created_by, created_at) VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT (name) DO UPDATE SET groups = ?3, created_by = ?4, created_at = ?5
+         RETURNING id, name, groups",
+    )
+    .bind(&id)
+    .bind(name)
+    .bind(serde_json::to_string(groups)?)
+    .bind(by)
+    .bind(now())
+    .fetch_one(db)
+    .await?;
+    row_to_template(&row)
 }
 
 // --- audit log ----------------------------------------------------------------

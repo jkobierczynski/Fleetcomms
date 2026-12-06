@@ -9,6 +9,7 @@ pub mod config;
 pub mod db;
 pub mod discord;
 pub mod error;
+pub mod plan;
 pub mod routes;
 pub mod voice;
 
@@ -26,6 +27,8 @@ pub struct AppState {
     pub discord: discord::Discord,
     pub voice: voice::Voice,
     pub tokens: auth::TokenKeys,
+    /// Pushed to connected clients over `GET /events`: (only for this user, event).
+    pub events: tokio::sync::broadcast::Sender<(Option<String>, fleetcomms_proto::ServerEvent)>,
     locks: UserLocks,
 }
 
@@ -41,8 +44,25 @@ impl AppState {
             discord,
             voice,
             tokens,
+            events: tokio::sync::broadcast::channel(256).0,
             locks: Default::default(),
         })
+    }
+
+    /// Tell connected clients (one user, or everyone) about a change.
+    pub fn notify(&self, to: Option<&str>, event: fleetcomms_proto::ServerEvent) {
+        // No receivers just means nobody is connected.
+        let _ = self.events.send((to.map(str::to_string), event));
+    }
+
+    /// Everyone with this channel open should ask for a new plan.
+    pub fn plan_changed(&self, channel_id: &str) {
+        self.notify(
+            None,
+            fleetcomms_proto::ServerEvent::PlanChanged {
+                channel_id: channel_id.to_string(),
+            },
+        );
     }
 
     pub fn user_lock(&self, discord_id: &str) -> Arc<tokio::sync::Mutex<()>> {
