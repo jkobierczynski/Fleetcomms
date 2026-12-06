@@ -72,7 +72,10 @@ enum Cmd {
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()),
+            // WebRTC logs every unreachable network adapter as an error; keep that
+            // out of the terminal unless asked for (RUST_LOG=libwebrtc=warn).
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "warn,libwebrtc=off".into()),
         )
         .with_writer(std::io::stderr)
         .init();
