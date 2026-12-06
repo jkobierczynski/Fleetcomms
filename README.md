@@ -53,7 +53,15 @@ A channel (one op) has groups. Everyone is in one group of a channel and hears i
 | Broadcast | the people who run the channel | everyone in the channel | `bind --net broadcast` (PTT 3) |
 | Monitor | nobody | anyone who asks with `--monitor`, where the group allows it | |
 
-Org admins run every channel; they let Fleet command run one with `fleetcomms commander "Op Night" Fay`. People who run a channel use:
+Org admins run every channel; they let Fleet command run one with `fleetcomms commander "Op Night" Fay`. People who run a channel open the admin panel, a window for a second screen:
+
+```sh
+fleetcomms panel "Op Night"
+```
+
+![Admin panel](docs/admin-panel.png)
+
+Each group is a column. Drag someone between columns to move them, or out of "Not in a group" to assign them. The `...` menu next to a person makes them lead, mutes, takes them out of their group or kicks them; a group's Lock and More buttons lock it, stop monitoring, let guests talk, rename or dissolve it. The top bar adds groups and saves or applies templates. Changes anyone makes show up in the panel within a second. The same things work from the command line:
 
 ```sh
 fleetcomms roster "Op Night"                            # groups and who is in them

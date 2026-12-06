@@ -254,6 +254,9 @@ pub struct Member {
     pub role: AppRole,
     pub group_id: String,
     pub is_lead: bool,
+    /// Muted in this channel: listen only.
+    #[serde(default)]
+    pub muted: bool,
 }
 
 /// `GET /channels/{id}/roster`.

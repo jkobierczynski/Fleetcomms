@@ -7,6 +7,7 @@ mod api;
 mod config;
 mod events;
 mod login;
+mod panel;
 mod ptt;
 mod store;
 mod voice;
@@ -131,6 +132,8 @@ enum Cmd {
         #[arg(long)]
         command_net: Option<String>,
     },
+    /// Open the admin panel for a channel: drag people between groups.
+    Panel { channel: String },
     /// Show a channel's groups and who is in them.
     Roster { channel: String },
     /// List accounts (Fleet command and Org admins).
@@ -372,6 +375,11 @@ async fn main() -> Result<()> {
                     ),
                 }
             }
+        }
+        Cmd::Panel { channel } => {
+            let mut api = api::Api::resume().await?;
+            let ch = admin::find_channel(&mut api, &channel).await?;
+            panel::run(api, ch.id, ch.name).await?
         }
         Cmd::Roster { channel } => admin::roster(&mut api::Api::resume().await?, &channel).await?,
         Cmd::Users => admin::users(&mut api::Api::resume().await?).await?,

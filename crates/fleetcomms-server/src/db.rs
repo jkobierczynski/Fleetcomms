@@ -1009,8 +1009,10 @@ pub async fn unkick(db: &Db, channel_id: &str, user_id: &str) -> Result<()> {
 
 pub async fn roster_members(db: &Db, channel_id: &str) -> Result<Vec<Member>> {
     let rows = sqlx::query(
-        "SELECT a.user_id, u.display_name, u.role, a.group_id, a.is_lead
+        "SELECT a.user_id, u.display_name, u.role, a.group_id, a.is_lead,
+                COALESCE(f.muted, 0) AS muted
          FROM assignments a JOIN users u ON u.id = a.user_id
+         LEFT JOIN channel_flags f ON f.channel_id = a.channel_id AND f.user_id = a.user_id
          WHERE a.channel_id = ? AND u.disabled = 0
          ORDER BY a.is_lead DESC, u.display_name COLLATE NOCASE",
     )
@@ -1028,6 +1030,7 @@ pub async fn roster_members(db: &Db, channel_id: &str) -> Result<Vec<Member>> {
                     .map_err(anyhow::Error::msg)?,
                 group_id: r.try_get("group_id")?,
                 is_lead: r.try_get::<i64, _>("is_lead")? != 0,
+                muted: r.try_get::<i64, _>("muted")? != 0,
             })
         })
         .collect()

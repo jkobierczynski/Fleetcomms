@@ -22,6 +22,13 @@ pub fn broadcast_room(channel_id: &str) -> String {
     format!("fc_bc_{channel_id}")
 }
 
+/// LiveKit's answer when someone is not in the room (or the room does not
+/// exist): nothing to change, so not worth logging.
+pub fn is_not_in_room(e: &anyhow::Error) -> bool {
+    let msg = format!("{e:#}");
+    msg.contains("not_found") || msg.contains("does not exist")
+}
+
 /// What a LiveKit room name refers to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RoomRef {
