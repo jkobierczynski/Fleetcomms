@@ -99,3 +99,17 @@ async fn older_check_cannot_undo_newer_removal_or_reenable() {
         .unwrap();
     assert_eq!(after.role, AppRole::Member);
 }
+
+#[tokio::test]
+async fn newer_login_updates_role() {
+    let (pool, _g) = temp_db().await;
+    db::upsert_discord_user(&pool, "8", "P", AppRole::Guest, db::stamp())
+        .await
+        .unwrap()
+        .unwrap();
+    let u = db::upsert_discord_user(&pool, "8", "P", AppRole::OrgAdmin, db::stamp())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(u.role, AppRole::OrgAdmin);
+}
