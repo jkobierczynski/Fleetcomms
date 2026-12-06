@@ -163,9 +163,9 @@ async fn main() -> Result<()> {
             match ended {
                 Ok(true) => println!("Signed out. This device's session has ended on the server."),
                 Ok(false) => println!(
-                    "Signed out on this PC. The server no longer accepts this device's session, \
-                     but could not confirm it ended; it expires on its own within 30 days. \
-                     To end every session at once, ask an Org admin."
+                    "Signed out on this PC. The server did not confirm that this device's session \
+                     ended, and this PC can no longer use it. Any server-side remainder expires when \
+                     its refresh token does (set by the server's refresh_token_ttl_days)."
                 ),
                 Err(e) => bail!(
                     "could not end the session on the server: {e}\n\
