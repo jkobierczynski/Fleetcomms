@@ -858,6 +858,20 @@ async fn groups_leads_commanders_kicks_mutes_and_templates() {
         )
         .await;
     assert_eq!(plan.grants[0].access, VoiceAccess::Listen);
+    let roster: Roster = api
+        .json(
+            "GET",
+            &format!("/channels/{}/roster", ch.id),
+            Some(ann_t),
+            None,
+        )
+        .await;
+    assert!(
+        roster
+            .members
+            .iter()
+            .any(|m| m.display_name == "Ben" && m.muted)
+    );
 
     // Fleet command kicks Ben: no plan, no self-join, until assigned again.
     let (status, _, _) = api

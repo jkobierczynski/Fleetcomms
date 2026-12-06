@@ -78,7 +78,8 @@ Part 1 (server and command line):
 
 Part 2:
 
-- [ ] Admin panel window: groups as columns, drag members between them, buttons for lead, mute, kick, lock and templates.
+- [x] `fleetcomms panel <channel>`: an egui window (glow renderer) with a column per group; drag people between columns; per-person menu for lead, mute, unassign, kick and (Org admins) who runs the channel; per-group lock, monitoring, guest talk, rename, dissolve; add groups; save and apply templates. Follows `/events`, so others' changes show within a second.
+- [ ] The overlay's interactive mode as a second way into the panel (design doc), with chat in step 6.
 
 ### Step 6: Chat groups
 

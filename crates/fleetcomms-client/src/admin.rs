@@ -159,7 +159,8 @@ pub async fn roster(api: &mut Api, channel: &str) -> Result<()> {
         }
         for m in members {
             let lead = if m.is_lead { "  lead" } else { "" };
-            println!("      {}  ({}){lead}", m.display_name, m.role);
+            let muted = if m.muted { "  muted" } else { "" };
+            println!("      {}  ({}){lead}{muted}", m.display_name, m.role);
         }
     }
     Ok(())

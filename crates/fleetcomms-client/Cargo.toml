@@ -16,6 +16,9 @@ fleetcomms-overlay.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 crossterm = "0.28"
+# Admin panel window. glow (OpenGL) keeps the exe smaller than wgpu; x11 and
+# wayland only matter for Linux builds.
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "accesskit", "x11", "wayland"] }
 directories = "6"
 ed25519-dalek.workspace = true
 futures-util = "0.3"
