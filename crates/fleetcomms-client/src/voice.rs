@@ -129,6 +129,110 @@ pub struct JoinOptions {
     pub overlay: Option<fleetcomms_overlay::Options>,
 }
 
+/// The microphones and headphones (or speakers) voice can use.
+#[derive(Debug, Clone, Default)]
+pub struct AudioDevices {
+    pub microphones: Vec<crate::config::AudioDevice>,
+    pub headphones: Vec<crate::config::AudioDevice>,
+}
+
+/// List the audio devices. Opens the audio system briefly when no voice
+/// session holds it.
+pub fn audio_devices() -> Result<AudioDevices> {
+    let audio = PlatformAudio::new().map_err(|e| anyhow::anyhow!("audio devices: {e}"))?;
+    let dev = |id: &str, name: &str| crate::config::AudioDevice {
+        id: id.to_string(),
+        name: name.to_string(),
+    };
+    Ok(AudioDevices {
+        microphones: audio
+            .recording_devices()
+            .map(|d| dev(d.id.as_str(), &d.name))
+            .collect(),
+        headphones: audio
+            .playout_devices()
+            .map(|d| dev(d.id.as_str(), &d.name))
+            .collect(),
+    })
+}
+
+/// The listed device that is the saved one: same id, else same name.
+pub fn find_device<'a>(
+    list: &'a [crate::config::AudioDevice],
+    saved: &crate::config::AudioDevice,
+) -> Option<&'a crate::config::AudioDevice> {
+    list.iter()
+        .find(|d| d.id == saved.id)
+        .or_else(|| list.iter().find(|d| d.name == saved.name))
+}
+
+/// Use the saved microphone and headphones. `live` switches devices of a
+/// running session. Returns lines about what happened.
+fn use_devices(
+    audio: &PlatformAudio,
+    saved: &crate::config::AudioSettings,
+    live: bool,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    let list = AudioDevices {
+        microphones: audio
+            .recording_devices()
+            .map(|d| crate::config::AudioDevice {
+                id: d.id.as_str().to_string(),
+                name: d.name.clone(),
+            })
+            .collect(),
+        headphones: audio
+            .playout_devices()
+            .map(|d| crate::config::AudioDevice {
+                id: d.id.as_str().to_string(),
+                name: d.name.clone(),
+            })
+            .collect(),
+    };
+    if let Some(want) = &saved.microphone {
+        match find_device(&list.microphones, want) {
+            Some(d) => {
+                let id = RecordingDeviceId::from_unchecked_guid(&d.id);
+                let r = if live {
+                    audio.switch_recording_device(&id)
+                } else {
+                    audio.set_recording_device(&id)
+                };
+                match r {
+                    Ok(()) => lines.push(format!("Microphone: {}", d.name)),
+                    Err(e) => lines.push(format!("Could not use the microphone {}: {e}", d.name)),
+                }
+            }
+            None => lines.push(format!(
+                "The microphone {} is not plugged in; using the Windows default.",
+                want.name
+            )),
+        }
+    }
+    if let Some(want) = &saved.headphones {
+        match find_device(&list.headphones, want) {
+            Some(d) => {
+                let id = PlayoutDeviceId::from_unchecked_guid(&d.id);
+                let r = if live {
+                    audio.switch_playout_device(&id)
+                } else {
+                    audio.set_playout_device(&id)
+                };
+                match r {
+                    Ok(()) => lines.push(format!("Headphones: {}", d.name)),
+                    Err(e) => lines.push(format!("Could not use the headphones {}: {e}", d.name)),
+                }
+            }
+            None => lines.push(format!(
+                "The headphones {} are not plugged in; using the Windows default.",
+                want.name
+            )),
+        }
+    }
+    lines
+}
+
 /// Short tag for a net, shown in the terminal and the overlay.
 fn tag(net: Net) -> &'static str {
     match net {
@@ -704,13 +808,14 @@ fn sync_meter(
     want: bool,
     allowed: bool,
     threshold_db: f32,
+    mic: Option<String>,
     tx: &mpsc::UnboundedSender<Input>,
 ) -> Option<String> {
     match (want && allowed, meter.is_some()) {
         (true, false) => {
             let tx = tx.clone();
             let mut gate = fleetcomms_input::VoiceGate::new(threshold_db);
-            match fleetcomms_input::mic_levels(move |db| {
+            match fleetcomms_input::mic_levels(mic.as_deref(), move |db| {
                 if let Some(open) = gate.feed(db, std::time::Instant::now()) {
                     let _ = tx.send(Input::Vad(open));
                 }
@@ -736,6 +841,11 @@ fn sync_meter(
         }
         _ => None,
     }
+}
+
+/// The chosen microphone's name, for the voice activation meter.
+fn mic_name(cfg: &crate::config::Config) -> Option<String> {
+    cfg.audio.microphone.as_ref().map(|d| d.name.clone())
 }
 
 /// Post a message typed in the overlay or sent by a button. It shows up
@@ -810,6 +920,9 @@ pub async fn join(api: &mut Api, opts: JoinOptions, host: Host) -> Result<()> {
     let _ = audio.set_echo_cancellation(true, true);
     let _ = audio.set_noise_suppression(true, true);
     let _ = audio.set_auto_gain_control(true, true);
+    for line in use_devices(&audio, &cfg.audio, false) {
+        say!("{line}");
+    }
 
     let (room_tx, mut room_events) = mpsc::unbounded_channel();
     let mut session = Session {
@@ -992,6 +1105,7 @@ pub async fn join(api: &mut Api, opts: JoinOptions, host: Host) -> Result<()> {
         vad_wanted,
         session.vad_allowed,
         cfg.voice.threshold_db,
+        mic_name(&cfg),
         &vad_tx,
     ) {
         say!("{line}");
@@ -1029,6 +1143,7 @@ pub async fn join(api: &mut Api, opts: JoinOptions, host: Host) -> Result<()> {
                             vad_wanted,
                             session.vad_allowed,
                             cfg.voice.threshold_db,
+                            mic_name(&cfg),
                             &vad_tx,
                         ) {
                             say!("{line}");
@@ -1147,6 +1262,31 @@ pub async fn join(api: &mut Api, opts: JoinOptions, host: Host) -> Result<()> {
                 Some(Input::Monitor(groups)) => {
                     req.monitor = groups;
                     replan_soon = true;
+                }
+                Some(Input::AudioDevices) => {
+                    match crate::config::Config::load() {
+                        Ok(c) => {
+                            for line in use_devices(&session.audio, &c.audio, true) {
+                                say!("{line}");
+                            }
+                            if c.audio.microphone.is_none() && c.audio.headphones.is_none() {
+                                say!("Using the Windows default microphone and headphones from the next join.");
+                            }
+                            // The meter follows the microphone.
+                            if meter.is_some() {
+                                meter = None;
+                                let _ = sync_meter(
+                                    &mut meter,
+                                    vad_wanted,
+                                    session.vad_allowed,
+                                    cfg.voice.threshold_db,
+                                    mic_name(&c),
+                                    &vad_tx,
+                                );
+                            }
+                        }
+                        Err(e) => say!("{e:#}"),
+                    }
                 }
                 Some(Input::Quit) | None => break,
             },
@@ -1333,6 +1473,20 @@ mod tests {
             members_may_post_pictures: false,
             max_picture_kb: fleetcomms_proto::DEFAULT_PICTURE_KB,
         }
+    }
+
+    #[test]
+    fn saved_device_is_found_by_id_then_name() {
+        let d = |id: &str, name: &str| crate::config::AudioDevice {
+            id: id.into(),
+            name: name.into(),
+        };
+        let list = vec![d("{a}", "Speakers"), d("{b}", "Headset")];
+        // Same id, renamed: still that device.
+        assert_eq!(find_device(&list, &d("{b}", "Old name")), Some(&list[1]));
+        // New id (another USB port), same name.
+        assert_eq!(find_device(&list, &d("{z}", "Headset")), Some(&list[1]));
+        assert_eq!(find_device(&list, &d("{z}", "Gone")), None);
     }
 
     #[test]

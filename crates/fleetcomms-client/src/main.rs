@@ -244,6 +244,15 @@ enum Cmd {
         #[command(subcommand)]
         cmd: admin::TemplateCmd,
     },
+    /// List microphones and headphones, or pick the ones voice uses:
+    /// `devices --mic "USB" --headphones "Headset"` (part of the name is
+    /// enough; "default" goes back to the Windows default).
+    Devices {
+        #[arg(long)]
+        mic: Option<String>,
+        #[arg(long)]
+        headphones: Option<String>,
+    },
     /// Sign out and end this device's session on the server.
     Logout {
         /// Only forget the session on this PC (when the server is unreachable).
@@ -546,6 +555,7 @@ async fn main() -> Result<()> {
             )
             .await?
         }
+        Cmd::Devices { mic, headphones } => devices(mic, headphones)?,
         Cmd::Template { cmd } => admin::template(&mut api::Api::resume().await?, cmd).await?,
         Cmd::Logout { local } => {
             if local {
@@ -606,7 +616,8 @@ async fn voice_activation(
         let threshold = cfg.voice.threshold_db;
         println!("Speak normally, then stay quiet. Showing your level for 15 seconds...");
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<f32>();
-        let meter = fleetcomms_input::mic_levels(move |db| {
+        let mic = cfg.audio.microphone.as_ref().map(|d| d.name.as_str());
+        let meter = fleetcomms_input::mic_levels(mic, move |db| {
             let _ = tx.send(db);
         })?;
         let end = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
@@ -652,6 +663,65 @@ fn detach_console() {
             unsafe { FreeConsole() };
         }
     }
+}
+
+fn devices(mic: Option<String>, headphones: Option<String>) -> Result<()> {
+    let list = voice::audio_devices()?;
+    let mut cfg = config::Config::load()?;
+    let pick = |kind: &str,
+                want: &str,
+                all: &[config::AudioDevice]|
+     -> Result<Option<config::AudioDevice>> {
+        if want.eq_ignore_ascii_case("default") {
+            return Ok(None);
+        }
+        let w = want.to_lowercase();
+        let hits: Vec<&config::AudioDevice> = all
+            .iter()
+            .filter(|d| d.name.to_lowercase().contains(&w))
+            .collect();
+        match hits.as_slice() {
+            [one] => Ok(Some((*one).clone())),
+            [] => bail!("no {kind} named like \"{want}\": run `fleetcomms devices` for the list"),
+            _ => bail!("\"{want}\" matches several {kind}s; give more of the name"),
+        }
+    };
+    let changed = mic.is_some() || headphones.is_some();
+    if let Some(m) = mic {
+        cfg.audio.microphone = pick("microphone", &m, &list.microphones)?;
+    }
+    if let Some(h) = headphones {
+        cfg.audio.headphones = pick("headphone", &h, &list.headphones)?;
+    }
+    if changed {
+        cfg.save()?;
+    }
+    let show = |title: &str, all: &[config::AudioDevice], saved: &Option<config::AudioDevice>| {
+        println!("{title}:");
+        let chosen = saved.as_ref().and_then(|s| voice::find_device(all, s));
+        for d in all {
+            let mark = if chosen == Some(d) { "*" } else { " " };
+            println!(" {mark} {}", d.name);
+        }
+        match (saved, chosen) {
+            (None, _) => println!("   (using the Windows default)"),
+            (Some(s), None) => println!(
+                "   ({} is not plugged in: using the Windows default)",
+                s.name
+            ),
+            _ => {}
+        }
+    };
+    show("Microphones", &list.microphones, &cfg.audio.microphone);
+    show(
+        "Headphones and speakers",
+        &list.headphones,
+        &cfg.audio.headphones,
+    );
+    if changed {
+        println!("Saved. Voice uses them from the next join.");
+    }
+    Ok(())
 }
 
 /// Show the overlay with sample names for a few seconds.

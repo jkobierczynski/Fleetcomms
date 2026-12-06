@@ -17,6 +17,26 @@ pub struct Config {
     pub chat: ChatSettings,
     #[serde(default)]
     pub voice: VoiceSettings,
+    #[serde(default)]
+    pub audio: AudioSettings,
+}
+
+/// Which microphone and headphones voice uses; unset means the Windows default.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AudioSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub microphone: Option<AudioDevice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headphones: Option<AudioDevice>,
+}
+
+/// A device as the audio system reports it. The id finds it again after it is
+/// unplugged and plugged back in; the name is shown, and used when the id is
+/// gone (a new driver, another USB port).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioDevice {
+    pub id: String,
+    pub name: String,
 }
 
 /// Voice activation: transmit on your group while you speak, where the

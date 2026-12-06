@@ -115,6 +115,7 @@ Part 3 (requested after part 2):
 - [x] One session for the whole app: clones of the API client share the access token and refresh once; a refresh rejected because another Fleetcomms on the PC rotated the token picks up the saved one.
 - [x] Started by a double-click on Windows, the console window closes; from a terminal it stays.
 - [x] A visible `x` on each message for chat admins (and on your own).
+- [x] Microphone and headphone choice (Jurgen's ask): Settings pickers and `fleetcomms devices`, saved by device id with the name as fallback, switched live in voice through PlatformAudio; the voice activation meter listens to the same microphone.
 
 ### Step 7: Encryption, signing, updates
 
