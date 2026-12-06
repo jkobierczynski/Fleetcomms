@@ -46,11 +46,14 @@ launcher; steps 5 to 7 make it a real Discord replacement.
 - [x] Audit log of logins, role changes, invites, channels and removals, readable by Org admins.
 - [ ] Optional RSI handle check (code in the RSI profile bio).
 
-### Step 3: Raw Input and HID push-to-talk
+### Step 3: Raw Input and HID push-to-talk — **in progress**
 
-- Replace terminal PTT with Raw Input (`RegisterRawInputDevices` + `RIDEV_INPUTSINK`) for keyboard and mouse, and raw HID for joysticks (VIRPIL buttons beyond 32).
-- Input thread drops unbound events; nothing is stored.
-- Bindings saved in the client config; a "press the button you want" binder.
+- [x] `fleetcomms-input` crate: a hidden window on its own thread registers Raw Input with `RIDEV_INPUTSINK` for keyboards, mice and HID controllers (joystick, gamepad, multi-axis), so PTT works while the game has focus.
+- [x] HID buttons are read with the HID parser (`HidP_GetButtonCaps`, `HidP_GetUsages`), per report id, so devices with more than 32 buttons and several reports work. The first report of each device only sets a baseline.
+- [x] Left and right modifiers are distinct; key repeat gives one press; left and right mouse buttons cannot be bound.
+- [x] The input thread drops unbound events on the spot; nothing is logged or stored.
+- [x] `fleetcomms bind` ("press the button you want", Esc cancels), `--add`, `--show`, `--clear`; bindings in `client.toml`. Several bindings: talking while any is held.
+- [ ] Try it in game with a VIRPIL or VKB stick and with Star Citizen in focus.
 
 ### Step 4: Overlay roster with speaking indicators
 

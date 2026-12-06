@@ -3,6 +3,7 @@
 //! voice room with push-to-talk.
 
 mod api;
+mod config;
 mod login;
 mod ptt;
 mod store;
@@ -47,9 +48,24 @@ enum Cmd {
         /// Monitor without transmitting.
         #[arg(long)]
         listen_only: bool,
-        /// Push-to-talk key: a letter, digit, space, insert, pageup, f13...
-        #[arg(long, default_value = "space")]
-        ptt: String,
+        /// Use a terminal push-to-talk key instead of the saved bindings (a
+        /// letter, digit, space, insert, pageup, f13...). It only works while
+        /// this window has focus.
+        #[arg(long)]
+        ptt: Option<String>,
+    },
+    /// Set the push-to-talk button: press any key, mouse button or joystick
+    /// button. It then works while the game has focus.
+    Bind {
+        /// Keep the current bindings and add this one (any of them talks).
+        #[arg(long)]
+        add: bool,
+        /// Show the current bindings.
+        #[arg(long, conflicts_with_all = ["add", "clear"])]
+        show: bool,
+        /// Remove all bindings (back to the terminal key).
+        #[arg(long, conflicts_with = "add")]
+        clear: bool,
     },
     /// Issue an invite code (Fleet command and Org admins).
     Invite {
@@ -129,6 +145,7 @@ async fn main() -> Result<()> {
             )
             .await?;
         }
+        Cmd::Bind { add, show, clear } => bind(add, show, clear).await?,
         Cmd::Invite { role, hours } => {
             let mut api = api::Api::resume().await?;
             let inv = api.create_invite(role, hours).await?;
@@ -178,6 +195,52 @@ async fn main() -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+async fn bind(add: bool, show: bool, clear: bool) -> Result<()> {
+    let mut cfg = config::Config::load()?;
+    let mut bindings = cfg.bindings()?;
+    if show {
+        if bindings.is_empty() {
+            println!("No push-to-talk bindings. Run `fleetcomms bind` to set one.");
+        }
+        for b in &bindings {
+            println!("{}  ({b})", b.describe());
+        }
+        return Ok(());
+    }
+    if clear {
+        cfg.set_bindings(&[]);
+        cfg.save()?;
+        println!("Push-to-talk bindings removed. `join` uses the terminal key again.");
+        return Ok(());
+    }
+    println!(
+        "Press the key, mouse button (middle, 4 or 5) or joystick button you want for push-to-talk.\n\
+         It is detected even while another window has focus. Esc cancels."
+    );
+    let got = tokio::task::spawn_blocking(|| {
+        fleetcomms_input::capture(std::time::Duration::from_secs(60))
+    })
+    .await??;
+    let b = match got {
+        fleetcomms_input::Captured::Cancelled => {
+            println!("Cancelled. Nothing changed.");
+            return Ok(());
+        }
+        fleetcomms_input::Captured::Pressed(b) => b,
+    };
+    if !add {
+        bindings.clear();
+    }
+    if !bindings.contains(&b) {
+        bindings.push(b);
+    }
+    cfg.set_bindings(&bindings);
+    cfg.save()?;
+    let names: Vec<String> = bindings.iter().map(|b| b.describe()).collect();
+    println!("Push-to-talk: {}", names.join(" or "));
     Ok(())
 }
 

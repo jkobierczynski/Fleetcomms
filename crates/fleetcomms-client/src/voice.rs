@@ -19,11 +19,22 @@ macro_rules! say {
 pub struct JoinOptions {
     pub group_id: String,
     pub listen_only: bool,
-    pub ptt_key: String,
+    /// A terminal PTT key. When unset, the bindings from `fleetcomms bind`
+    /// are used, falling back to Space in the terminal.
+    pub ptt_key: Option<String>,
 }
 
 pub async fn join(api: &mut Api, opts: JoinOptions) -> Result<()> {
-    let key = ptt::parse_key(&opts.ptt_key)?;
+    let global = match &opts.ptt_key {
+        Some(_) => Vec::new(),
+        None => crate::config::Config::load()?.bindings()?,
+    };
+    let term_key_name = opts.ptt_key.clone().unwrap_or_else(|| "space".into());
+    let term_key = if global.is_empty() {
+        Some(ptt::parse_key(&term_key_name)?)
+    } else {
+        None
+    };
     let vt = api.voice_token(&opts.group_id, opts.listen_only).await?;
     let me = api.user().cloned().context("no user")?;
 
@@ -69,19 +80,33 @@ pub async fn join(api: &mut Api, opts: JoinOptions) -> Result<()> {
     print_roster(&roster);
 
     let (tx, mut inputs) = mpsc::unbounded_channel();
-    let reader = ptt::spawn(key, tx)?;
-    let leave = ptt::leave_key(key);
-    let mode = reader.mode;
-    if mic.is_some() {
-        match mode {
-            Mode::Hold => say!("Hold [{}] to talk. Press {leave} to leave.", opts.ptt_key),
+    let listener = if mic.is_some() && !global.is_empty() {
+        Some(ptt::spawn_global(global.clone(), tx.clone())?)
+    } else {
+        None
+    };
+    let reader = ptt::spawn(term_key, tx)?;
+    let leave = ptt::leave_key(term_key);
+    if mic.is_none() {
+        say!("Press {leave} to leave.");
+    } else if listener.is_some() {
+        let names: Vec<String> = global.iter().map(|b| b.describe()).collect();
+        say!(
+            "Hold [{}] to talk, also while the game has focus. Press {leave} in this window to leave.",
+            names.join(" or ")
+        );
+    } else {
+        match reader.mode {
+            Mode::Hold => say!("Hold [{term_key_name}] to talk. Press {leave} to leave."),
             Mode::Toggle => say!(
-                "Press [{}] to start and stop talking (this terminal cannot report key releases). Press {leave} to leave.",
-                opts.ptt_key
+                "Press [{term_key_name}] to start and stop talking (this terminal cannot report key releases). Press {leave} to leave."
             ),
         }
-    } else {
-        say!("Press {leave} to leave.");
+        if cfg!(windows) {
+            say!(
+                "This key only works while this window has focus. Run `fleetcomms bind` for a button that works in-game."
+            );
+        }
     }
 
     loop {
@@ -118,7 +143,8 @@ pub async fn join(api: &mut Api, opts: JoinOptions) -> Result<()> {
         }
     }
 
-    // Stop the key reader and restore the terminal before anything else prints.
+    // Stop the input threads and restore the terminal before anything else prints.
+    drop(listener);
     drop(reader);
     let _ = room.close().await;
     drop(audio);

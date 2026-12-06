@@ -35,17 +35,18 @@ Download `fleetcomms.exe` from the latest CI run (Actions → CI → artifacts),
 fleetcomms login --server https://comms.example.org     # Discord sign-in in the browser
 fleetcomms redeem --server https://comms.example.org ABCD-EFGH-JKLM-NPQR --name "Ace"   # or an invite code
 fleetcomms channels
-fleetcomms join "Op Night/Wing Alpha" --ptt space       # hold space to talk, q to leave
+fleetcomms bind                                         # press your PTT key, mouse or joystick button
+fleetcomms join "Op Night/Wing Alpha"                   # hold it to talk (also in-game), q to leave
 fleetcomms join "Op Night/Command net" --listen-only    # monitor
 fleetcomms invite --role guest --hours 48               # Fleet command and Org admins
 ```
 
-Push-to-talk currently reads the terminal, so it works while the terminal has focus. Push-to-talk while the game has focus (Raw Input and HOTAS) is build step 3.
+`fleetcomms bind` saves a push-to-talk button that works while the game has focus: any keyboard key, the middle or side mouse buttons, or any joystick, throttle or pedal button (VIRPIL and VKB buttons above 32 included). `bind --add` adds a second one, `bind --show` lists them, `bind --clear` removes them. Without a binding, `join` falls back to a terminal key (`--ptt space`) that only works while the terminal has focus. The input thread only reacts to the bound buttons; nothing else is logged or stored.
 
 ## Develop
 
 ```sh
-cargo test          # shared types and server, including an end-to-end login test against a fake Discord
+cargo test          # shared types, input bindings and server, including an end-to-end login test against a fake Discord
 cargo build -p fleetcomms-client   # needs clang 21+ on Linux for libwebrtc; Windows builds with MSVC
 ```
 
