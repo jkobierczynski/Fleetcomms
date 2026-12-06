@@ -83,6 +83,7 @@ launcher; steps 5 to 7 make it a real Discord replacement.
 - **Audio stack:** the design names `cpal` plus WebRTC's audio processing. The LiveKit Rust SDK (0.12) now ships `PlatformAudio`, which drives WASAPI through WebRTC's own audio device module with echo cancellation, noise suppression and gain control built in. Step 1 uses it; `cpal` comes back only if step 4 needs raw mic levels the SDK doesn't expose. MMCSS "Pro Audio" registration is still to check against the SDK's audio thread.
 - **Session tokens:** HS256 JWTs (10 minutes) whose session id is checked on every request, so revocation is immediate; refresh tokens are single use and stored hashed.
 - **Until step 5,** any non-guest may talk in any group; group assignment arrives with the admin panel.
+- **Voice passes after removal (decided by Jurgen, 2026-12-06):** no admission gate in front of LiveKit. A removed member could still use a voice pass issued before removal, but passes last 2 minutes and the LiveKit webhook kicks the account within seconds of joining.
 - **Linux client builds** need clang 21 because of the prebuilt libwebrtc; CI builds the client on Windows, its target.
 
 ## Open questions
