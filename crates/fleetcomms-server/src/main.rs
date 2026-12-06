@@ -90,6 +90,12 @@ async fn serve(state: AppState) -> Result<()> {
 
     let app = routes::router(state.clone()).layer(tower_http::trace::TraceLayer::new_for_http());
     let listener = tokio::net::TcpListener::bind(&state.cfg.bind).await?;
+    tracing::info!(
+        guild = %state.cfg.discord.guild_id,
+        mapped_roles = state.cfg.discord.roles.len(),
+        unmapped_role = ?state.cfg.discord.unmapped_role,
+        "Discord role mapping loaded"
+    );
     tracing::info!(addr = %state.cfg.bind, "listening");
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown())

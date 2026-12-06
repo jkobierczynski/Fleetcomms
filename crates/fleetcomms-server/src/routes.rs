@@ -154,6 +154,12 @@ async fn discord_callback_inner(s: &AppState, q: CallbackQuery) -> anyhow::Resul
         ));
     };
     let login_code = db::put_login_code(&s.db, &user.id).await?;
+    tracing::info!(
+        user = %user.id,
+        discord_roles = ?member.roles,
+        mapped = role.as_str(),
+        "Discord login"
+    );
     db::audit(&s.db, &user.id, "login", role.as_str()).await;
 
     let mut back = url::Url::parse(&format!("http://127.0.0.1:{port}/callback"))?;
