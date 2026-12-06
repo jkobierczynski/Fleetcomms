@@ -20,7 +20,7 @@ On a VPS with Docker and two DNS names (one for the org server, one for LiveKit)
    # edit Caddyfile with your two domains
    docker compose up -d
    ```
-3. Open UDP 50000-50200 and TCP 80, 443 and 7881 in the firewall.
+3. Open UDP 50000-50200 and TCP 80, 443 and 7881 in the firewall. Port 7880 stays closed: Caddy proxies it.
 4. Create a channel and a break-glass admin:
    ```sh
    docker compose exec fleetcomms fleetcomms-server channel "Op Night" "Command net" "Wing Alpha"

@@ -26,6 +26,7 @@ pub fn router(state: AppState) -> Router {
         .route("/voice/token", post(voice_token))
         .route("/invites", post(create_invite))
         .route("/admin/audit", get(audit_log))
+        .route("/livekit/webhook", post(livekit_webhook))
         .with_state(state)
 }
 
@@ -63,7 +64,15 @@ struct CallbackQuery {
     error: Option<String>,
 }
 
+fn escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
 fn page(title: &str, body: &str) -> Response {
+    let (title, body) = (escape(title), escape(body));
     let html = format!(
         "<!doctype html><meta charset=utf-8><title>Fleetcomms</title>\
          <body style=\"font-family:system-ui;background:#0b1220;color:#dbe4f0;padding:3rem\">\
@@ -76,10 +85,11 @@ async fn discord_callback(State(s): State<AppState>, Query(q): Query<CallbackQue
     match discord_callback_inner(&s, q).await {
         Ok(r) => r,
         Err(e) => {
-            tracing::warn!(error = %e, "Discord login failed");
+            // Details stay in the server log; the browser gets a fixed message.
+            tracing::warn!(error = ?e, "Discord login failed");
             page(
                 "Sign-in failed",
-                &format!("{e}. Close this tab and try again from the app."),
+                "Something went wrong. Close this tab and try again from the app.",
             )
         }
     }
@@ -100,6 +110,8 @@ async fn discord_callback_inner(s: &AppState, q: CallbackQuery) -> anyhow::Resul
     };
 
     let user_token = s.discord.exchange_code(&code).await?;
+    // Taken before asking Discord, so a removal that lands after this moment wins.
+    let checked_at = db::now();
     let member = match s.discord.member_with_user_token(&user_token).await? {
         Membership::Member(m) => m,
         Membership::NotMember => {
@@ -125,8 +137,22 @@ async fn discord_callback_inner(s: &AppState, q: CallbackQuery) -> anyhow::Resul
             "You are in the org's Discord server but hold none of the roles that give access. Ask an officer.",
         ));
     };
-    let user =
-        db::upsert_discord_user(&s.db, &discord_user.id, &member.display_name(), role).await?;
+    let lock = s.user_lock(&discord_user.id);
+    let _held = lock.lock().await;
+    let Some(user) = db::upsert_discord_user(
+        &s.db,
+        &discord_user.id,
+        &member.display_name(),
+        role,
+        checked_at,
+    )
+    .await?
+    else {
+        return Ok(page(
+            "Access removed",
+            "Your access was removed while you were signing in. If you are back in the org's Discord server, try again.",
+        ));
+    };
     let login_code = db::put_login_code(&s.db, &user.id).await?;
     db::audit(&s.db, &user.id, "login", role.as_str()).await;
 
@@ -171,8 +197,10 @@ async fn open_session(
     let user = db::get_user(&s.db, &user.id)
         .await?
         .ok_or(ApiError::Unauthorized)?;
-    let (sid, refresh_token) =
-        db::create_session(&s.db, &user.id, s.cfg.refresh_token_ttl_days).await?;
+    // Inserted only if the account is still enabled at this moment.
+    let (sid, refresh_token) = db::create_session(&s.db, &user.id, s.cfg.refresh_token_ttl_days)
+        .await?
+        .ok_or(ApiError::Unauthorized)?;
     session_response(s, &user, &sid, refresh_token)
 }
 
@@ -220,21 +248,26 @@ async fn redeem_invite(
         ));
     }
     let device_key = verify_device_proof(&req.device_public_key, &req.signature, &req.code)?;
-    let Some(role) = db::redeem_invite(&s.db, &req.code, name).await? else {
+    let Some((user, sid, refresh_token)) = db::redeem_invite(
+        &s.db,
+        &req.code,
+        name,
+        &device_key,
+        s.cfg.refresh_token_ttl_days,
+    )
+    .await?
+    else {
         return Err(ApiError::Forbidden(
             "invite code is unknown, used or expired".into(),
         ));
     };
-    let user = db::create_local_user(&s.db, name, role, &device_key).await?;
     db::audit(
         &s.db,
         &user.id,
         "invite_redeemed",
-        &format!("{name} as {role}"),
+        &format!("{name} as {}", user.role),
     )
     .await;
-    let (sid, refresh_token) =
-        db::create_session(&s.db, &user.id, s.cfg.refresh_token_ttl_days).await?;
     Ok(Json(session_response(&s, &user, &sid, refresh_token)?))
 }
 
@@ -257,27 +290,32 @@ async fn refresh(
     if let Some(discord_id) = &user.discord_id
         && s.discord.has_bot()
     {
+        let lock = s.user_lock(discord_id);
+        let _held = lock.lock().await;
+        let checked_at = db::now();
         match s.discord.member_with_bot(discord_id).await {
             Ok(Membership::Member(m)) => match s.discord.config().map_roles(&m.roles) {
                 Some(role) => {
-                    if role != user.role {
-                        db::audit(
-                            &s.db,
-                            &user.id,
-                            "role_changed",
-                            &format!("{} -> {}", user.role, role),
-                        )
-                        .await;
-                    }
-                    db::set_user_role(&s.db, &user.id, role, Some(&m.display_name())).await?;
+                    // A demotion ends this user's other sessions and drops them from
+                    // voice rooms; this session continues with the lower role.
+                    crate::bot::apply_role(
+                        &s,
+                        &user,
+                        role,
+                        Some(&m.display_name()),
+                        checked_at,
+                        Some(&sid),
+                    )
+                    .await?;
                 }
                 None => {
-                    crate::bot::remove_access(&s, &user.id, "lost all mapped roles").await;
+                    crate::bot::remove_access(&s, &user.id, "holds none of the mapped roles")
+                        .await?;
                     return Err(ApiError::Unauthorized);
                 }
             },
             Ok(Membership::NotMember) => {
-                crate::bot::remove_access(&s, &user.id, "no longer in the Discord server").await;
+                crate::bot::remove_access(&s, &user.id, "no longer in the Discord server").await?;
                 return Err(ApiError::Unauthorized);
             }
             // Discord outage: keep the session on the last known role snapshot.
@@ -289,6 +327,9 @@ async fn refresh(
     let user = db::get_user(&s.db, &user_id)
         .await?
         .ok_or(ApiError::Unauthorized)?;
+    if user.disabled {
+        return Err(ApiError::Unauthorized);
+    }
     Ok(Json(session_response(&s, &user, &sid, new_refresh)?))
 }
 
@@ -447,4 +488,41 @@ async fn audit_log(
     Ok(Json(
         db::audit_log(&s.db, q.limit.unwrap_or(100).clamp(1, 1000)).await?,
     ))
+}
+
+/// LiveKit calls this for room events. A grant minted before someone lost access
+/// stays valid until it expires, so when a disabled or unknown account joins a
+/// room, remove it straight away.
+async fn livekit_webhook(
+    State(s): State<AppState>,
+    headers: axum::http::HeaderMap,
+    body: String,
+) -> ApiResult<()> {
+    let auth = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .ok_or(ApiError::Unauthorized)?;
+    let event = s
+        .voice
+        .receive_webhook(&body, auth)
+        .map_err(|_| ApiError::Unauthorized)?;
+    if event.event != "participant_joined" {
+        return Ok(());
+    }
+    let (Some(room), Some(p)) = (event.room, event.participant) else {
+        return Ok(());
+    };
+    let allowed = matches!(db::get_user(&s.db, &p.identity).await?, Some(u) if !u.disabled);
+    if !allowed {
+        tracing::warn!(identity = %p.identity, room = %room.name, "removed account joined a room; removing it");
+        s.voice.remove_from_room(&room.name, &p.identity).await;
+        db::audit(
+            &s.db,
+            "livekit",
+            "removed_from_room",
+            &format!("{} from {}", p.identity, room.name),
+        )
+        .await;
+    }
+    Ok(())
 }

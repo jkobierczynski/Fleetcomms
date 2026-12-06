@@ -50,7 +50,7 @@ pub async fn discord(server: &str) -> Result<UserInfo> {
         .context("timed out waiting for the browser sign-in")??;
 
     let (pk, sig) = proof(&code)?;
-    let mut api = Api::new(server);
+    let mut api = Api::new(server)?;
     let session: SessionResponse = api
         .post_public(
             "/auth/exchange",
@@ -69,48 +69,72 @@ pub async fn discord(server: &str) -> Result<UserInfo> {
 async fn wait_for_code(listener: &TcpListener, expected_state: &str) -> Result<String> {
     loop {
         let (mut sock, _) = listener.accept().await?;
-        let mut buf = vec![0u8; 8192];
-        let n = sock.read(&mut buf).await?;
-        let req = String::from_utf8_lossy(&buf[..n]);
-        let Some(target) = req.lines().next().and_then(|l| l.split_whitespace().nth(1)) else {
+        // One slow or odd connection must not stall sign-in: bounded read, with a timeout.
+        let Ok(Ok(target)) =
+            tokio::time::timeout(Duration::from_secs(5), read_request_target(&mut sock)).await
+        else {
             continue;
         };
         let Ok(u) = url::Url::parse(&format!("http://127.0.0.1{target}")) else {
             continue;
         };
-        if u.path() != "/callback" {
-            let _ = sock
-                .write_all(
-                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                )
-                .await;
-            continue;
-        }
         let get = |k: &str| {
             u.query_pairs()
                 .find(|(key, _)| key == k)
                 .map(|(_, v)| v.into_owned())
         };
-        let (Some(code), Some(state)) = (get("code"), get("state")) else {
-            continue;
-        };
-        let resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            DONE_PAGE.len(),
-            DONE_PAGE
-        );
-        let _ = sock.write_all(resp.as_bytes()).await;
-        if state != expected_state {
-            bail!("sign-in state did not match; try again");
+        let matching = u.path() == "/callback" && get("state").as_deref() == Some(expected_state);
+        match (matching, get("code")) {
+            (true, Some(code)) => {
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    DONE_PAGE.len(),
+                    DONE_PAGE
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                return Ok(code);
+            }
+            // Anything else (favicon, a stale tab, a mismatched state) is refused
+            // and we keep waiting for the real callback.
+            _ => {
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+            }
         }
-        return Ok(code);
+    }
+}
+
+/// Read until the end of the HTTP request line (at most 8 KiB) and return its target.
+async fn read_request_target(sock: &mut tokio::net::TcpStream) -> Result<String> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 1024];
+    loop {
+        if let Some(end) = buf.windows(2).position(|w| w == b"\r\n") {
+            let line = String::from_utf8_lossy(&buf[..end]).into_owned();
+            return line
+                .split_whitespace()
+                .nth(1)
+                .map(str::to_string)
+                .context("malformed request");
+        }
+        if buf.len() >= 8192 {
+            bail!("request line too long");
+        }
+        let n = sock.read(&mut chunk).await?;
+        if n == 0 {
+            bail!("connection closed");
+        }
+        buf.extend_from_slice(&chunk[..n]);
     }
 }
 
 /// Redeem an invite code for a local account (no Discord needed).
 pub async fn invite(server: &str, code: &str, display_name: &str) -> Result<UserInfo> {
     let (pk, sig) = proof(code)?;
-    let mut api = Api::new(server);
+    let mut api = Api::new(server)?;
     let session: SessionResponse = api
         .post_public(
             "/auth/invite",

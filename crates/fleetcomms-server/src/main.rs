@@ -60,10 +60,7 @@ async fn main() -> Result<()> {
             println!("{code}  ({role}, valid {hours}h, single use)");
         }
         Cmd::Channel { name, groups } => {
-            let ch = db::create_channel(&state.db, &name).await?;
-            for g in groups {
-                db::create_group(&state.db, &ch.id, &g, false).await?;
-            }
+            let ch = db::create_channel_with_groups(&state.db, &name, &groups).await?;
             db::audit(&state.db, "cli", "channel_created", &name).await;
             println!("created channel {} ({})", ch.name, ch.id);
         }
@@ -86,7 +83,8 @@ async fn serve(state: AppState) -> Result<()> {
         });
     } else {
         tracing::warn!(
-            "no Discord bot token: members who leave keep access until their session expires"
+            "no Discord bot token: departures and role changes in Discord are not detected, \
+             and refreshes keep working on the role seen at login"
         );
     }
 

@@ -69,17 +69,19 @@ pub async fn join(api: &mut Api, opts: JoinOptions) -> Result<()> {
     print_roster(&roster);
 
     let (tx, mut inputs) = mpsc::unbounded_channel();
-    let mode = ptt::spawn(key, tx)?;
+    let reader = ptt::spawn(key, tx)?;
+    let leave = ptt::leave_key(key);
+    let mode = reader.mode;
     if mic.is_some() {
         match mode {
-            Mode::Hold => say!("Hold [{}] to talk. Press q to leave.", opts.ptt_key),
+            Mode::Hold => say!("Hold [{}] to talk. Press {leave} to leave.", opts.ptt_key),
             Mode::Toggle => say!(
-                "Press [{}] to start and stop talking (this terminal cannot report key releases). Press q to leave.",
+                "Press [{}] to start and stop talking (this terminal cannot report key releases). Press {leave} to leave.",
                 opts.ptt_key
             ),
         }
     } else {
-        say!("Press q to leave.");
+        say!("Press {leave} to leave.");
     }
 
     loop {
@@ -116,6 +118,8 @@ pub async fn join(api: &mut Api, opts: JoinOptions) -> Result<()> {
         }
     }
 
+    // Stop the key reader and restore the terminal before anything else prints.
+    drop(reader);
     let _ = room.close().await;
     drop(audio);
     say!("Left the room.");

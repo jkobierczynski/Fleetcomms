@@ -6,8 +6,10 @@
 use crate::config::LiveKitConfig;
 use anyhow::Result;
 use fleetcomms_proto::{AppRole, Group, VoiceAccess};
+use livekit_api::access_token::TokenVerifier;
 use livekit_api::access_token::{AccessToken, VideoGrants};
 use livekit_api::services::room::RoomClient;
+use livekit_api::webhooks::WebhookReceiver;
 use std::time::Duration;
 
 /// LiveKit room name for a group.
@@ -92,25 +94,49 @@ impl Voice {
         )
     }
 
-    /// Remove a user from every active room. Errors are logged, not returned:
-    /// the session is already revoked, so this is best effort.
+    /// Remove a user from every active room, retrying while the room list is
+    /// unavailable. Their sessions are already revoked by the time this runs;
+    /// the LiveKit webhook also drops them if they join with an older grant.
     pub async fn kick_everywhere(&self, identity: &str) {
-        let rooms = match self.rooms.list_rooms(vec![]).await {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::warn!(error = %e, identity, "could not list LiveKit rooms to remove user");
-                return;
+        let mut delay = Duration::from_secs(1);
+        let rooms = loop {
+            match self.rooms.list_rooms(vec![]).await {
+                Ok(r) => break r,
+                Err(e) if delay <= Duration::from_secs(16) => {
+                    tracing::warn!(error = %e, identity, "could not list LiveKit rooms; retrying");
+                    tokio::time::sleep(delay).await;
+                    delay *= 2;
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, identity, "gave up removing user from LiveKit rooms");
+                    return;
+                }
             }
         };
         for room in rooms {
-            match self.rooms.remove_participant(&room.name, identity).await {
-                Ok(()) => tracing::info!(identity, room = %room.name, "removed from room"),
-                // Not found just means they were not in this room.
-                Err(e) => {
-                    tracing::debug!(error = %e, identity, room = %room.name, "remove_participant")
-                }
-            }
+            self.remove_from_room(&room.name, identity).await;
         }
+    }
+
+    pub async fn remove_from_room(&self, room: &str, identity: &str) {
+        match self.rooms.remove_participant(room, identity).await {
+            Ok(()) => tracing::info!(identity, room, "removed from room"),
+            // Not found just means they were not in this room.
+            Err(e) => tracing::debug!(error = %e, identity, room, "remove_participant"),
+        }
+    }
+
+    /// Verify and decode a webhook call from LiveKit.
+    pub fn receive_webhook(
+        &self,
+        body: &str,
+        auth: &str,
+    ) -> Result<livekit_protocol::WebhookEvent> {
+        let receiver = WebhookReceiver::new(TokenVerifier::with_api_key(
+            &self.cfg.api_key,
+            &self.cfg.api_secret,
+        ));
+        Ok(receiver.receive(body, auth.strip_prefix("Bearer ").unwrap_or(auth))?)
     }
 }
 

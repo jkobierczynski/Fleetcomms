@@ -36,7 +36,11 @@ launcher; steps 5 to 7 make it a real Discord replacement.
 - [x] Device key: Ed25519 key generated on first login, proven with a signature, bound to the account; fingerprint shown to the user and put in LiveKit participant metadata. A changed key is allowed but audited.
 - [x] Discord role ids map to the five app roles in `fleetcomms.toml`; highest wins; unmapped members are refused or get a configurable role.
 - [x] Refresh re-checks roles with the bot token, so promotions apply at the next refresh. If Discord is down, the last role snapshot is used.
-- [x] Membership bot (serenity gateway): on leave, ban, or losing all mapped roles it disables the account, revokes sessions and removes the user from every LiveKit room. Demotions end sessions immediately; promotions wait for refresh.
+- [x] Membership bot (serenity gateway): every member event triggers a fresh lookup of that member, serialized per user, so out-of-order events cannot apply stale roles. After a fresh gateway connection all active accounts are reconciled, since Discord does not replay missed events.
+- [x] Leaving or being banned disables the account, revokes sessions and removes the user from every LiveKit room. Losing all mapped roles does the same when `unmapped_role` is unset; when it is set (for example `guest`), the member is demoted to that role instead, because they are still in the Discord server.
+- [x] Demotions (seen by the bot or at refresh) end the user's other sessions and drop them from voice rooms at once; promotions take effect at the next refresh. Older observations never overwrite newer ones, and a removal is never undone by a membership check that started before it.
+- [x] A LiveKit webhook drops a removed account that joins a room with a grant issued before its removal; join grants last 2 minutes.
+- [x] Only Discord's "Unknown Member" counts as having left; "Unknown Guild" (a misconfigured guild id or bot) is treated as a failed lookup, never as everyone leaving.
 - [x] Invite codes: single use, carry a role and expiry; Fleet command may invite up to Member, Org admins anything. `fleetcomms-server invite --role org_admin` creates break-glass admins from the VPS shell.
 - [x] Per-group LiveKit tokens with role-based grants (Guests listen-only unless the group is open to guests; anyone may ask for listen-only to monitor).
 - [x] Audit log of logins, role changes, invites, channels and removals, readable by Org admins.

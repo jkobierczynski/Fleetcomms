@@ -53,6 +53,15 @@ pub struct Discord {
     api_base: String,
 }
 
+const UNKNOWN_GUILD: u64 = 10004;
+const UNKNOWN_MEMBER: u64 = 10007;
+
+#[derive(Deserialize)]
+struct DiscordError {
+    #[serde(default)]
+    code: u64,
+}
+
 #[derive(Deserialize)]
 struct TokenResponse {
     access_token: String,
@@ -131,6 +140,18 @@ impl Discord {
             .send()
             .await
             .context("contacting Discord")?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            // With the user's own token, a guild they are not in is "Unknown Guild".
+            let code = resp
+                .json::<DiscordError>()
+                .await
+                .map(|e| e.code)
+                .unwrap_or(0);
+            return match code {
+                UNKNOWN_GUILD | UNKNOWN_MEMBER => Ok(Membership::NotMember),
+                _ => bail!("Discord member lookup failed: 404 (code {code})"),
+            };
+        }
         Self::membership(resp).await
     }
 
@@ -153,11 +174,22 @@ impl Discord {
     }
 
     async fn membership(resp: reqwest::Response) -> Result<Membership> {
-        match resp.status() {
-            s if s.is_success() => Ok(Membership::Member(resp.json().await?)),
-            // 404 Unknown Member / Unknown Guild for the user: not in the guild.
-            reqwest::StatusCode::NOT_FOUND => Ok(Membership::NotMember),
-            s => bail!("Discord member lookup failed: {s}"),
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(Membership::Member(resp.json().await?));
+        }
+        let code = resp
+            .json::<DiscordError>()
+            .await
+            .map(|e| e.code)
+            .unwrap_or(0);
+        // Only "Unknown Member" (10007) proves someone is not in the guild. "Unknown
+        // Guild" (10004) means our guild id or bot setup is wrong: that must not
+        // look like every member leaving. For the user-token endpoint Discord
+        // answers a non-member with Unknown Guild, since they cannot see it.
+        match (status, code) {
+            (reqwest::StatusCode::NOT_FOUND, UNKNOWN_MEMBER) => Ok(Membership::NotMember),
+            _ => bail!("Discord member lookup failed: {status} (code {code})"),
         }
     }
 }

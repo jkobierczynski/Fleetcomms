@@ -12,7 +12,12 @@ pub mod error;
 pub mod routes;
 pub mod voice;
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+/// One lock per Discord user, so membership checks for the same person (bot
+/// events, refreshes, logins) never interleave.
+type UserLocks = Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -21,6 +26,7 @@ pub struct AppState {
     pub discord: discord::Discord,
     pub voice: voice::Voice,
     pub tokens: auth::TokenKeys,
+    locks: UserLocks,
 }
 
 impl AppState {
@@ -35,6 +41,12 @@ impl AppState {
             discord,
             voice,
             tokens,
+            locks: Default::default(),
         })
+    }
+
+    pub fn user_lock(&self, discord_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.locks.lock().expect("lock poisoned");
+        locks.entry(discord_id.to_string()).or_default().clone()
     }
 }

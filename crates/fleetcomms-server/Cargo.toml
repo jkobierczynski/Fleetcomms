@@ -13,7 +13,8 @@ base64.workspace = true
 clap.workspace = true
 ed25519-dalek.workspace = true
 jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto"] }
-livekit-api = { version = "0.12", default-features = false, features = ["services", "access-token", "rustls-tls-webpki-roots"] }
+livekit-api = { version = "0.12", default-features = false, features = ["services", "access-token", "webhooks", "rustls-tls-webpki-roots"] }
+livekit-protocol = "0.10"
 rand.workspace = true
 reqwest.workspace = true
 serde.workspace = true

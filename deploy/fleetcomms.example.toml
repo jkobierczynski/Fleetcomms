@@ -51,4 +51,5 @@ url = "wss://livekit.example.org"
 # What this server uses for the LiveKit server API (same host, see docker-compose.yml).
 api_url = "http://127.0.0.1:7880"
 api_key = "fleetcomms"
-token_ttl_secs = 600
+# Join grants only need to last until the client connects.
+token_ttl_secs = 120

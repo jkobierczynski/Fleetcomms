@@ -5,7 +5,7 @@ use crate::error::ApiError;
 use anyhow::Result;
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, VerifyingKey};
 use fleetcomms_proto::AppRole;
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
@@ -116,7 +116,10 @@ pub fn verify_device_proof(
     let key = VerifyingKey::from_bytes(&pk_arr).map_err(|_| bad())?;
     let sig_bytes = fleetcomms_proto::unb64(signature_b64).map_err(|_| bad())?;
     let sig = Signature::from_slice(&sig_bytes).map_err(|_| bad())?;
-    key.verify(&fleetcomms_proto::proof_message(code), &sig)
+    if key.is_weak() {
+        return Err(bad());
+    }
+    key.verify_strict(&fleetcomms_proto::proof_message(code), &sig)
         .map_err(|_| bad())?;
     Ok(pk_bytes)
 }

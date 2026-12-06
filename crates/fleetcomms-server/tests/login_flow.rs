@@ -22,6 +22,11 @@ async fn fake_discord(roles: Roles) -> String {
     let r1 = roles.clone();
     let r2 = roles.clone();
     let member = |roles: &Roles| match roles.lock().unwrap().clone() {
+        // An empty role list stands in for "Discord is misconfigured or broken".
+        Some(rs) if rs.is_empty() => (
+            StatusCode::NOT_FOUND,
+            axum::Json(json!({"message": "Unknown Guild", "code": 10004})),
+        ),
         Some(rs) => (
             StatusCode::OK,
             axum::Json(json!({
@@ -32,7 +37,7 @@ async fn fake_discord(roles: Roles) -> String {
         ),
         None => (
             StatusCode::NOT_FOUND,
-            axum::Json(json!({"message": "Unknown Member"})),
+            axum::Json(json!({"message": "Unknown Member", "code": 10007})),
         ),
     };
     let app = Router::new()
@@ -109,6 +114,24 @@ struct Api {
 }
 
 impl Api {
+    async fn webhook(
+        &self,
+        body: &str,
+        auth: Option<&str>,
+    ) -> (StatusCode, Vec<u8>, Option<String>) {
+        let mut req = Request::builder().method("POST").uri("/livekit/webhook");
+        if let Some(a) = auth {
+            req = req.header(header::AUTHORIZATION, a);
+        }
+        let resp = self
+            .app
+            .clone()
+            .oneshot(req.body(Body::from(body.to_string())).unwrap())
+            .await
+            .unwrap();
+        (resp.status(), vec![], None)
+    }
+
     async fn call(
         &self,
         method: &str,
@@ -408,6 +431,19 @@ async fn discord_login_channels_voice_invites_and_removal() {
         "old refresh token must not work twice"
     );
 
+    // A broken Discord setup ("Unknown Guild") must not look like everyone leaving:
+    // refresh keeps working on the last role snapshot.
+    *roles.lock().unwrap() = Some(vec![]);
+    let refreshed: SessionResponse = api
+        .json(
+            "POST",
+            "/auth/refresh",
+            None,
+            Some(json!({"refresh_token": refreshed.refresh_token})),
+        )
+        .await;
+    assert_eq!(refreshed.user.role, AppRole::Member);
+
     // Left the Discord server: refresh fails and the access token stops working at once.
     *roles.lock().unwrap() = None;
     let (status, _, _) = api
@@ -423,6 +459,40 @@ async fn discord_login_channels_voice_invites_and_removal() {
         .call("GET", "/me", Some(&refreshed.access_token), None)
         .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // LiveKit reports the removed account joining with an older grant: the
+    // webhook is accepted and the account is pulled from the room.
+    let body = json!({
+        "event": "participant_joined",
+        "id": "ev1",
+        "room": {"name": "fc_x"},
+        "participant": {"identity": "discord:42"},
+    })
+    .to_string();
+    let (status, _, _) = api.webhook(&body, Some(&signed_webhook(&body))).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = api.webhook(&body, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _, _) = api.webhook(&body, Some(&signed_webhook("{}"))).await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "body must match the signed hash"
+    );
+}
+
+fn signed_webhook(body: &str) -> String {
+    use base64::Engine;
+    use sha2::Digest;
+    let hash =
+        base64::engine::general_purpose::STANDARD.encode(sha2::Sha256::digest(body.as_bytes()));
+    livekit_api::access_token::AccessToken::with_api_key(
+        "lkkey",
+        "lksecret-lksecret-lksecret-lksecret",
+    )
+    .with_sha256(&hash)
+    .to_jwt()
+    .unwrap()
 }
 
 #[tokio::test]

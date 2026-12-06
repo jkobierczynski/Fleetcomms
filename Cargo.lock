@@ -973,6 +973,7 @@ dependencies = [
  "http-body-util",
  "jsonwebtoken",
  "livekit-api",
+ "livekit-protocol",
  "rand 0.8.8",
  "reqwest 0.12.28",
  "serde",
@@ -1853,6 +1854,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47e53219f2a4c51768631d20e93e5f4f6e18b220713102199893bebff08a474b"
 dependencies = [
  "async-trait",
+ "base64 0.21.7",
  "chrono",
  "http",
  "livekit-protocol",

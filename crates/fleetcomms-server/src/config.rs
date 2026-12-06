@@ -91,7 +91,7 @@ fn default_refresh_ttl() -> u64 {
     30
 }
 fn default_voice_ttl() -> u64 {
-    600
+    120
 }
 
 impl Config {

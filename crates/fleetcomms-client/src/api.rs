@@ -15,8 +15,22 @@ pub struct Api {
 }
 
 impl Api {
-    pub fn new(server: &str) -> Self {
-        Self {
+    /// Credentials only travel over HTTPS. Plain HTTP is accepted for this
+    /// machine only (`localhost`, `127.0.0.1`, `[::1]`), for local testing.
+    pub fn new(server: &str) -> Result<Self> {
+        let url = url::Url::parse(server).context("invalid server URL")?;
+        let local = matches!(
+            url.host_str(),
+            Some("localhost" | "127.0.0.1" | "[::1]" | "::1")
+        );
+        match url.scheme() {
+            "https" => {}
+            "http" if local => {}
+            _ => bail!(
+                "the server URL must start with https:// (http:// is allowed only for localhost)"
+            ),
+        }
+        Ok(Self {
             http: reqwest::Client::builder()
                 .user_agent(concat!("fleetcomms-client/", env!("CARGO_PKG_VERSION")))
                 .timeout(std::time::Duration::from_secs(15))
@@ -25,7 +39,7 @@ impl Api {
             server: server.trim_end_matches('/').to_string(),
             access_token: None,
             session: None,
-        }
+        })
     }
 
     /// Resume the saved session, refreshing it so roles are current.
@@ -33,7 +47,7 @@ impl Api {
         let Some(session) = store::load_session()? else {
             bail!("not signed in: run `fleetcomms login --server <url>` first");
         };
-        let mut api = Api::new(&session.server);
+        let mut api = Api::new(&session.server)?;
         api.session = Some(session);
         api.refresh().await?;
         Ok(api)
@@ -174,7 +188,11 @@ impl Api {
     pub async fn logout(&mut self) -> Result<()> {
         let url = self.url("/auth/logout");
         let token = self.access_token.clone().context("not signed in")?;
-        let _ = self.http.post(&url).bearer_auth(token).send().await;
+        let resp = self.http.post(&url).bearer_auth(token).send().await?;
+        if !resp.status().is_success() && resp.status() != reqwest::StatusCode::UNAUTHORIZED {
+            bail!("the server did not confirm sign-out ({})", resp.status());
+        }
+        // Confirmed (or the session had already ended): forget it here too.
         store::clear_session()
     }
 }

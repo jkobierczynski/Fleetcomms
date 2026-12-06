@@ -60,8 +60,12 @@ enum Cmd {
     },
     /// Create a channel with groups (Org admins), e.g. `create-channel "Op Night" "Command net" "Wing Alpha"`.
     CreateChannel { name: String, groups: Vec<String> },
-    /// Sign out and end this device's session.
-    Logout,
+    /// Sign out and end this device's session on the server.
+    Logout {
+        /// Only forget the session on this PC (when the server is unreachable).
+        #[arg(long)]
+        local: bool,
+    },
 }
 
 #[tokio::main]
@@ -130,17 +134,38 @@ async fn main() -> Result<()> {
         Cmd::CreateChannel { name, groups } => {
             let mut api = api::Api::resume().await?;
             let ch = api.create_channel(&name).await?;
+            println!("created channel {} ({})", ch.name, ch.id);
             for g in groups {
-                api.create_group(&ch.id, &g, false).await?;
+                match api.create_group(&ch.id, &g, false).await {
+                    Ok(gr) => println!("  - {} ({})", gr.name, gr.id),
+                    Err(e) => bail!(
+                        "group \"{g}\" was not created: {e}. The channel and the groups above exist."
+                    ),
+                }
             }
-            println!("created {} ({})", ch.name, ch.id);
         }
-        Cmd::Logout => {
-            if let Ok(mut api) = api::Api::resume().await {
-                api.logout().await?;
+        Cmd::Logout { local } => {
+            if local {
+                store::clear_session()?;
+                println!(
+                    "Forgot the session on this PC. It stays valid on the server until it expires."
+                );
+                return Ok(());
             }
-            store::clear_session()?;
-            println!("Signed out.");
+            let ended = match api::Api::resume().await {
+                Ok(mut api) => api.logout().await,
+                // resume() deletes the saved session when the server says it already ended.
+                Err(_) if store::load_session()?.is_none() => Ok(()),
+                Err(e) => Err(e),
+            };
+            match ended {
+                Ok(()) => println!("Signed out. This device's session has ended on the server."),
+                Err(e) => bail!(
+                    "could not end the session on the server: {e}\n\
+                     Your session is still saved. Run `fleetcomms logout` again when the server is reachable, \
+                     or `fleetcomms logout --local` to only forget it on this PC."
+                ),
+            }
         }
     }
     Ok(())

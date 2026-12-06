@@ -13,6 +13,9 @@ use crossterm::event::{
     PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::{execute, terminal};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use tokio::sync::mpsc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,7 +53,7 @@ pub fn parse_key(s: &str) -> Result<KeyCode> {
     })
 }
 
-/// Guard that puts the terminal back as it was.
+/// Puts the terminal back as it was.
 struct RawMode {
     enhanced: bool,
 }
@@ -64,9 +67,35 @@ impl Drop for RawMode {
     }
 }
 
-/// Read the terminal on a blocking thread and send PTT events.
-/// Returns the mode chosen for this terminal.
-pub fn spawn(key: KeyCode, tx: mpsc::UnboundedSender<Input>) -> Result<Mode> {
+/// The running PTT reader. Dropping it stops the reader thread, waits for it,
+/// and only then restores the terminal.
+pub struct Reader {
+    pub mode: Mode,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    _raw: RawMode,
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Shift turns 'v' into 'V'; the binding should not care.
+fn normalize(code: KeyCode) -> KeyCode {
+    match code {
+        KeyCode::Char(c) => KeyCode::Char(c.to_ascii_lowercase()),
+        other => other,
+    }
+}
+
+/// Read the terminal on a background thread and send PTT events.
+pub fn spawn(key: KeyCode, tx: mpsc::UnboundedSender<Input>) -> Result<Reader> {
+    let key = normalize(key);
     terminal::enable_raw_mode()?;
     let enhanced = !cfg!(windows)
         && terminal::supports_keyboard_enhancement().unwrap_or(false)
@@ -75,26 +104,35 @@ pub fn spawn(key: KeyCode, tx: mpsc::UnboundedSender<Input>) -> Result<Mode> {
             PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::REPORT_EVENT_TYPES)
         )
         .is_ok();
+    let raw = RawMode { enhanced };
     let mode = if cfg!(windows) || enhanced {
         Mode::Hold
     } else {
         Mode::Toggle
     };
+    let stop = Arc::new(AtomicBool::new(false));
 
-    std::thread::spawn(move || {
-        let _guard = RawMode { enhanced };
+    let stop_flag = stop.clone();
+    let thread = std::thread::spawn(move || {
         let mut talking = false;
-        while let Ok(ev) = event::read() {
-            let Event::Key(k) = ev else { continue };
-            let ctrl_c =
-                k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL);
-            let quit =
-                ctrl_c || (k.code != key && matches!(k.code, KeyCode::Char('q') | KeyCode::Esc));
+        while !stop_flag.load(Ordering::Relaxed) {
+            // Poll so the thread notices `stop` instead of blocking forever.
+            match event::poll(Duration::from_millis(50)) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(_) => break,
+            }
+            let Ok(Event::Key(k)) = event::read() else {
+                continue;
+            };
+            let code = normalize(k.code);
+            let ctrl_c = code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL);
+            let quit = ctrl_c || (code != key && matches!(code, KeyCode::Char('q') | KeyCode::Esc));
             if quit && k.kind == KeyEventKind::Press {
                 let _ = tx.send(Input::Quit);
                 break;
             }
-            if k.code != key {
+            if code != key {
                 continue; // Unbound keys are dropped here and never stored.
             }
             let next = match (mode, k.kind) {
@@ -113,7 +151,21 @@ pub fn spawn(key: KeyCode, tx: mpsc::UnboundedSender<Input>) -> Result<Mode> {
             }
         }
     });
-    Ok(mode)
+    Ok(Reader {
+        mode,
+        stop,
+        thread: Some(thread),
+        _raw: raw,
+    })
+}
+
+/// The key that leaves the room, given the PTT binding.
+pub fn leave_key(ptt: KeyCode) -> &'static str {
+    if normalize(ptt) == KeyCode::Char('q') {
+        "Esc"
+    } else {
+        "q"
+    }
 }
 
 #[cfg(test)]
@@ -126,5 +178,8 @@ mod tests {
         assert_eq!(parse_key("F13").unwrap(), KeyCode::F(13));
         assert_eq!(parse_key("v").unwrap(), KeyCode::Char('v'));
         assert!(parse_key("hyperspace").is_err());
+        assert_eq!(normalize(KeyCode::Char('V')), KeyCode::Char('v'));
+        assert_eq!(leave_key(KeyCode::Char('q')), "Esc");
+        assert_eq!(leave_key(KeyCode::Char(' ')), "q");
     }
 }

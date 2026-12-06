@@ -8,7 +8,7 @@
 use anyhow::{Context, Result};
 use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub fn dir() -> Result<PathBuf> {
     if let Ok(d) = std::env::var("FLEETCOMMS_HOME") {
@@ -19,32 +19,48 @@ pub fn dir() -> Result<PathBuf> {
     Ok(dirs.config_dir().to_path_buf())
 }
 
-fn write_private(path: &PathBuf, bytes: &[u8]) -> Result<()> {
-    if let Some(p) = path.parent() {
-        std::fs::create_dir_all(p)?;
-    }
-    std::fs::write(path, bytes)?;
+/// Write a secret file: a private temporary file (mode 0600 from creation on
+/// Unix) renamed over the target, so the contents are never readable by others
+/// and a crash never leaves a half-written file.
+fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let dir = path.parent().context("file has no parent directory")?;
+    std::fs::create_dir_all(dir)?;
+    let tmp = path.with_extension("tmp");
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
+    let mut f = opts.open(&tmp)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(&tmp, path)?;
     Ok(())
 }
 
-/// Load the device key, creating it on first use.
+/// Load the device key, creating it only if none exists yet. Any other read
+/// error is returned, so a temporary problem never replaces the device identity.
 pub fn device_key() -> Result<SigningKey> {
     let path = dir()?.join("device.key");
-    if let Ok(bytes) = std::fs::read(&path) {
-        let arr: [u8; 32] = bytes
-            .as_slice()
-            .try_into()
-            .context("device.key is corrupt")?;
-        return Ok(SigningKey::from_bytes(&arr));
+    match std::fs::read(&path) {
+        Ok(bytes) => {
+            let arr: [u8; 32] = bytes
+                .as_slice()
+                .try_into()
+                .context("device.key is corrupt")?;
+            Ok(SigningKey::from_bytes(&arr))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let key = SigningKey::generate(&mut rand::rngs::OsRng);
+            write_private(&path, key.as_bytes())?;
+            Ok(key)
+        }
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
     }
-    let key = SigningKey::generate(&mut rand::rngs::OsRng);
-    write_private(&path, key.as_bytes())?;
-    Ok(key)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

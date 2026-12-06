@@ -70,6 +70,7 @@ pub struct User {
     pub role_checked_at: i64,
     pub device_public_key: Option<Vec<u8>>,
     pub disabled: bool,
+    pub disabled_at: Option<i64>,
 }
 
 impl User {
@@ -93,6 +94,7 @@ fn row_to_user(r: &sqlx::sqlite::SqliteRow) -> Result<User> {
         role_checked_at: r.try_get("role_checked_at")?,
         device_public_key: r.try_get("device_public_key")?,
         disabled: r.try_get::<i64, _>("disabled")? != 0,
+        disabled_at: r.try_get("disabled_at")?,
     })
 }
 
@@ -112,37 +114,80 @@ pub async fn get_user_by_discord(db: &Db, discord_id: &str) -> Result<Option<Use
     row.as_ref().map(row_to_user).transpose()
 }
 
-/// Create or refresh a Discord-backed user after a successful membership check.
-/// Re-enables a user who left and came back.
+/// Create or refresh a Discord-backed user after a successful membership check
+/// that started at `checked_at`.
+///
+/// Returns `None` when the check is stale: access was removed after it started,
+/// so it must not re-enable the account. A fresh check after a real rejoin does
+/// re-enable it, and then ends every session from before the removal.
 pub async fn upsert_discord_user(
     db: &Db,
     discord_id: &str,
     display_name: &str,
     role: AppRole,
-) -> Result<User> {
+    checked_at: i64,
+) -> Result<Option<User>> {
     let id = format!("discord:{discord_id}");
-    let t = now();
-    sqlx::query(
-        "INSERT INTO users (id, discord_id, display_name, role, role_checked_at, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?5)
-         ON CONFLICT(id) DO UPDATE SET display_name = ?3, role = ?4, role_checked_at = ?5, disabled = 0",
-    )
-    .bind(&id)
-    .bind(discord_id)
-    .bind(display_name)
-    .bind(role.as_str())
-    .bind(t)
-    .execute(db)
-    .await?;
-    Ok(get_user(db, &id).await?.expect("just inserted"))
+    let mut tx = db.begin().await?;
+    let existing = sqlx::query("SELECT * FROM users WHERE id = ?")
+        .bind(&id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    match existing.as_ref().map(row_to_user).transpose()? {
+        None => {
+            sqlx::query(
+                "INSERT INTO users (id, discord_id, display_name, role, role_checked_at, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+            )
+            .bind(&id)
+            .bind(discord_id)
+            .bind(display_name)
+            .bind(role.as_str())
+            .bind(checked_at)
+            .execute(&mut *tx)
+            .await?;
+        }
+        Some(u) => {
+            if u.disabled {
+                if u.disabled_at.unwrap_or(i64::MAX) >= checked_at {
+                    return Ok(None);
+                }
+                // Rejoined after a removal: nothing from before may come back.
+                sqlx::query("UPDATE sessions SET revoked = 1 WHERE user_id = ?")
+                    .bind(&id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            // Never let an older observation overwrite a newer role.
+            sqlx::query(
+                "UPDATE users SET display_name = ?2, disabled = 0, disabled_at = NULL,
+                     role = CASE WHEN role_checked_at <= ?4 THEN ?3 ELSE role END,
+                     role_checked_at = MAX(role_checked_at, ?4)
+                 WHERE id = ?1",
+            )
+            .bind(&id)
+            .bind(display_name)
+            .bind(role.as_str())
+            .bind(checked_at)
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+    let row = sqlx::query("SELECT * FROM users WHERE id = ?")
+        .bind(&id)
+        .fetch_one(&mut *tx)
+        .await?;
+    let user = row_to_user(&row)?;
+    tx.commit().await?;
+    Ok(Some(user))
 }
 
-pub async fn create_local_user(
-    db: &Db,
+pub async fn create_local_user_tx(
+    tx: &mut sqlx::SqliteConnection,
     display_name: &str,
     role: AppRole,
     device_key: &[u8],
-) -> Result<User> {
+) -> Result<String> {
     let id = format!("local:{}", uuid::Uuid::new_v4());
     let t = now();
     sqlx::query(
@@ -154,27 +199,76 @@ pub async fn create_local_user(
     .bind(role.as_str())
     .bind(t)
     .bind(device_key)
-    .execute(db)
+    .execute(&mut *tx)
     .await?;
-    Ok(get_user(db, &id).await?.expect("just inserted"))
+    Ok(id)
 }
 
-pub async fn set_user_role(
+/// What applying a role observed in Discord did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoleChange {
+    /// A newer observation was already stored; nothing changed.
+    Stale,
+    Unchanged,
+    Promoted {
+        from: AppRole,
+    },
+    /// Sessions other than `keep_session` were ended in the same transaction.
+    Demoted {
+        from: AppRole,
+    },
+}
+
+/// Store a role observed in Discord at `checked_at`. On a demotion, end the
+/// user's sessions (except `keep_session`) in the same transaction, so no token
+/// carrying the old role can be refreshed.
+pub async fn apply_role(
     db: &Db,
     id: &str,
     role: AppRole,
     display_name: Option<&str>,
-) -> Result<()> {
+    checked_at: i64,
+    keep_session: Option<&str>,
+) -> Result<RoleChange> {
+    let mut tx = db.begin().await?;
+    let row = sqlx::query("SELECT role, role_checked_at FROM users WHERE id = ?")
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    let Some(row) = row else {
+        return Ok(RoleChange::Stale);
+    };
+    let current: AppRole = row
+        .try_get::<String, _>("role")?
+        .parse()
+        .map_err(anyhow::Error::msg)?;
+    let last_checked: i64 = row.try_get("role_checked_at")?;
+    if last_checked > checked_at {
+        return Ok(RoleChange::Stale);
+    }
     sqlx::query(
         "UPDATE users SET role = ?2, role_checked_at = ?3, display_name = COALESCE(?4, display_name) WHERE id = ?1",
     )
     .bind(id)
     .bind(role.as_str())
-    .bind(now())
+    .bind(checked_at)
     .bind(display_name)
-    .execute(db)
+    .execute(&mut *tx)
     .await?;
-    Ok(())
+    let change = if role < current {
+        sqlx::query("UPDATE sessions SET revoked = 1 WHERE user_id = ?1 AND id IS NOT ?2")
+            .bind(id)
+            .bind(keep_session)
+            .execute(&mut *tx)
+            .await?;
+        RoleChange::Demoted { from: current }
+    } else if role > current {
+        RoleChange::Promoted { from: current }
+    } else {
+        RoleChange::Unchanged
+    };
+    tx.commit().await?;
+    Ok(change)
 }
 
 pub async fn set_device_key(db: &Db, id: &str, key: &[u8]) -> Result<()> {
@@ -189,8 +283,9 @@ pub async fn set_device_key(db: &Db, id: &str, key: &[u8]) -> Result<()> {
 /// Disable a user and revoke all their sessions.
 pub async fn disable_user(db: &Db, id: &str) -> Result<()> {
     let mut tx = db.begin().await?;
-    sqlx::query("UPDATE users SET disabled = 1 WHERE id = ?")
+    sqlx::query("UPDATE users SET disabled = 1, disabled_at = ?2 WHERE id = ?1")
         .bind(id)
+        .bind(now())
         .execute(&mut *tx)
         .await?;
     sqlx::query("UPDATE sessions SET revoked = 1 WHERE user_id = ?")
@@ -201,32 +296,48 @@ pub async fn disable_user(db: &Db, id: &str) -> Result<()> {
     Ok(())
 }
 
-pub async fn revoke_user_sessions(db: &Db, id: &str) -> Result<()> {
-    sqlx::query("UPDATE sessions SET revoked = 1 WHERE user_id = ?")
-        .bind(id)
-        .execute(db)
-        .await?;
-    Ok(())
+/// Every enabled Discord-backed account (for reconciling after a gateway reconnect).
+pub async fn enabled_discord_ids(db: &Db) -> Result<Vec<String>> {
+    let rows =
+        sqlx::query("SELECT discord_id FROM users WHERE discord_id IS NOT NULL AND disabled = 0")
+            .fetch_all(db)
+            .await?;
+    rows.iter().map(|r| Ok(r.try_get("discord_id")?)).collect()
 }
 
 // --- sessions ---------------------------------------------------------------
 
-/// Create a session; returns (session id, refresh token).
-pub async fn create_session(db: &Db, user_id: &str, ttl_days: u64) -> Result<(String, String)> {
+/// Create a session for an enabled user; returns (session id, refresh token),
+/// or `None` if the user is disabled at the moment of insertion.
+pub async fn create_session(
+    db: &Db,
+    user_id: &str,
+    ttl_days: u64,
+) -> Result<Option<(String, String)>> {
+    let mut conn = db.acquire().await?;
+    create_session_tx(&mut conn, user_id, ttl_days).await
+}
+
+pub async fn create_session_tx(
+    conn: &mut sqlx::SqliteConnection,
+    user_id: &str,
+    ttl_days: u64,
+) -> Result<Option<(String, String)>> {
     let id = uuid::Uuid::new_v4().to_string();
     let refresh = random_secret();
     let t = now();
-    sqlx::query(
-        "INSERT INTO sessions (id, user_id, refresh_hash, expires_at, created_at) VALUES (?, ?, ?, ?, ?)",
+    let res = sqlx::query(
+        "INSERT INTO sessions (id, user_id, refresh_hash, expires_at, created_at)
+         SELECT ?1, ?2, ?3, ?4, ?5 WHERE EXISTS (SELECT 1 FROM users WHERE id = ?2 AND disabled = 0)",
     )
     .bind(&id)
     .bind(user_id)
     .bind(hash(&refresh))
     .bind(t + (ttl_days as i64) * 86_400)
     .bind(t)
-    .execute(db)
+    .execute(&mut *conn)
     .await?;
-    Ok((id, refresh))
+    Ok((res.rows_affected() == 1).then_some((id, refresh)))
 }
 
 /// Swap a refresh token for a new one. Returns (session id, user id, new refresh token).
@@ -368,27 +479,50 @@ pub async fn create_invite(
     Ok((code, expires_at))
 }
 
-/// Mark an invite as redeemed and return its role, or `None` if it is unknown,
-/// expired or already used.
-pub async fn redeem_invite(db: &Db, code: &str, redeemed_by: &str) -> Result<Option<AppRole>> {
+/// Redeem an invite, create the local account and its first session in one
+/// transaction. Returns `None` if the code is unknown, expired or already used;
+/// the conditional update keeps two concurrent redemptions from both succeeding.
+pub async fn redeem_invite(
+    db: &Db,
+    code: &str,
+    display_name: &str,
+    device_key: &[u8],
+    ttl_days: u64,
+) -> Result<Option<(User, String, String)>> {
     let t = now();
+    let mut tx = db.begin().await?;
     let row = sqlx::query(
         "UPDATE invites SET redeemed_by = ?2, redeemed_at = ?3
          WHERE code_hash = ?1 AND redeemed_by IS NULL AND expires_at > ?3
          RETURNING role",
     )
     .bind(hash(&normalize_invite(code)))
-    .bind(redeemed_by)
+    .bind(display_name)
     .bind(t)
-    .fetch_optional(db)
+    .fetch_optional(&mut *tx)
     .await?;
-    match row {
-        Some(r) => {
-            let role: String = r.try_get("role")?;
-            Ok(Some(role.parse().map_err(anyhow::Error::msg)?))
-        }
-        None => Ok(None),
-    }
+    let Some(row) = row else { return Ok(None) };
+    let role: AppRole = row
+        .try_get::<String, _>("role")?
+        .parse()
+        .map_err(anyhow::Error::msg)?;
+    let user_id = create_local_user_tx(&mut tx, display_name, role, device_key).await?;
+    let (sid, refresh) = create_session_tx(&mut tx, &user_id, ttl_days)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("new account is disabled"))?;
+    sqlx::query("UPDATE invites SET redeemed_by = ?2 WHERE code_hash = ?1")
+        .bind(hash(&normalize_invite(code)))
+        .bind(&user_id)
+        .execute(&mut *tx)
+        .await?;
+    let user = row_to_user(
+        &sqlx::query("SELECT * FROM users WHERE id = ?")
+            .bind(&user_id)
+            .fetch_one(&mut *tx)
+            .await?,
+    )?;
+    tx.commit().await?;
+    Ok(Some((user, sid, refresh)))
 }
 
 // --- channels and groups ------------------------------------------------------
@@ -436,6 +570,41 @@ pub async fn create_channel(db: &Db, name: &str) -> Result<Channel> {
         id,
         name: name.to_string(),
         groups: vec![],
+    })
+}
+
+/// Create a channel and its groups together: all or nothing.
+pub async fn create_channel_with_groups(db: &Db, name: &str, groups: &[String]) -> Result<Channel> {
+    let mut tx = db.begin().await?;
+    let id = format!("ch_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+    let t = now();
+    sqlx::query("INSERT INTO channels (id, name, created_at) VALUES (?, ?, ?)")
+        .bind(&id)
+        .bind(name)
+        .bind(t)
+        .execute(&mut *tx)
+        .await?;
+    let mut out = Vec::new();
+    for g in groups {
+        let gid = format!("gr_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+        sqlx::query("INSERT INTO groups (id, channel_id, name, guests_may_talk, created_at) VALUES (?, ?, ?, 0, ?)")
+            .bind(&gid)
+            .bind(&id)
+            .bind(g)
+            .bind(t)
+            .execute(&mut *tx)
+            .await?;
+        out.push(Group {
+            id: gid,
+            name: g.clone(),
+            guests_may_talk: false,
+        });
+    }
+    tx.commit().await?;
+    Ok(Channel {
+        id,
+        name: name.to_string(),
+        groups: out,
     })
 }
 
