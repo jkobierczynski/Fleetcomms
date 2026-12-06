@@ -1,0 +1,104 @@
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+use fleetcomms_proto::AppRole;
+use fleetcomms_server::{AppState, bot, config::Config, db, routes};
+use std::path::PathBuf;
+
+#[derive(Parser)]
+#[command(name = "fleetcomms-server", version, about = "Fleetcomms org server")]
+struct Cli {
+    /// Path to the TOML config file.
+    #[arg(
+        short,
+        long,
+        env = "FLEETCOMMS_CONFIG",
+        default_value = "fleetcomms.toml"
+    )]
+    config: PathBuf,
+    #[command(subcommand)]
+    cmd: Option<Cmd>,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Run the server (default).
+    Serve,
+    /// Issue an invite code from the command line, e.g. for break-glass Org admin accounts.
+    Invite {
+        #[arg(long, default_value = "guest")]
+        role: AppRole,
+        #[arg(long, default_value_t = 48)]
+        hours: u32,
+    },
+    /// Create a channel with groups, e.g. `channel "Op Night" "Command net" "Wing Alpha"`.
+    Channel { name: String, groups: Vec<String> },
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "info,fleetcomms_server=debug,serenity=warn".into()),
+        )
+        .init();
+
+    let cli = Cli::parse();
+    let cfg = Config::load(&cli.config)?;
+    let state = AppState::new(cfg).await?;
+
+    match cli.cmd.unwrap_or(Cmd::Serve) {
+        Cmd::Invite { role, hours } => {
+            let (code, _) = db::create_invite(&state.db, role, "cli", hours).await?;
+            db::audit(
+                &state.db,
+                "cli",
+                "invite_issued",
+                &format!("{role} for {hours}h"),
+            )
+            .await;
+            println!("{code}  ({role}, valid {hours}h, single use)");
+        }
+        Cmd::Channel { name, groups } => {
+            let ch = db::create_channel(&state.db, &name).await?;
+            for g in groups {
+                db::create_group(&state.db, &ch.id, &g, false).await?;
+            }
+            db::audit(&state.db, "cli", "channel_created", &name).await;
+            println!("created channel {} ({})", ch.name, ch.id);
+        }
+        Cmd::Serve => serve(state).await?,
+    }
+    Ok(())
+}
+
+async fn serve(state: AppState) -> Result<()> {
+    if state.discord.has_bot() {
+        let s = state.clone();
+        tokio::spawn(async move {
+            // Keep retrying: an outage must not take the API down with it.
+            loop {
+                if let Err(e) = bot::run(s.clone()).await {
+                    tracing::error!(error = %e, "membership bot stopped; retrying in 30s");
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            }
+        });
+    } else {
+        tracing::warn!(
+            "no Discord bot token: members who leave keep access until their session expires"
+        );
+    }
+
+    let app = routes::router(state.clone()).layer(tower_http::trace::TraceLayer::new_for_http());
+    let listener = tokio::net::TcpListener::bind(&state.cfg.bind).await?;
+    tracing::info!(addr = %state.cfg.bind, "listening");
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown())
+        .await?;
+    Ok(())
+}
+
+async fn shutdown() {
+    let _ = tokio::signal::ctrl_c().await;
+}

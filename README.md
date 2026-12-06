@@ -1,0 +1,52 @@
+# Fleetcomms
+
+Fleet voice for Star Citizen orgs, separate from Discord, with Discord roles deciding who gets in.
+
+- **Voice** runs through a self-hosted [LiveKit](https://livekit.io) server.
+- **Access** comes from the org's Discord server: players log in with Discord, and their Discord roles map to Org admin, Fleet command, Group lead, Member or Guest. Leaving the Discord server removes access straight away.
+- **The client** is a single Rust program that sits beside the game (never inside it), so Easy Anti-Cheat has nothing to object to. Today it is a command-line client with push-to-talk; the in-game overlay, HOTAS push-to-talk, groups and chat follow. See [docs/PLAN.md](docs/PLAN.md).
+
+## Run the server
+
+On a VPS with Docker and two DNS names (one for the org server, one for LiveKit):
+
+1. Create a Discord application at <https://discord.com/developers/applications>:
+   - OAuth2: add the redirect `https://<org server domain>/auth/discord/callback`.
+   - Bot: create a bot, enable **Server Members Intent**, and invite it to the org's Discord server (no permissions needed).
+2. In `deploy/`:
+   ```sh
+   cp .env.example .env                          # secrets
+   cp fleetcomms.example.toml fleetcomms.toml    # guild id, role ids, domains
+   # edit Caddyfile with your two domains
+   docker compose up -d
+   ```
+3. Open UDP 50000-50200 and TCP 80, 443 and 7881 in the firewall.
+4. Create a channel and a break-glass admin:
+   ```sh
+   docker compose exec fleetcomms fleetcomms-server channel "Op Night" "Command net" "Wing Alpha"
+   docker compose exec fleetcomms fleetcomms-server invite --role org_admin --hours 24
+   ```
+
+## Use the client
+
+Download `fleetcomms.exe` from the latest CI run (Actions → CI → artifacts), or build it with `cargo build --release -p fleetcomms-client`.
+
+```sh
+fleetcomms login --server https://comms.example.org     # Discord sign-in in the browser
+fleetcomms redeem --server https://comms.example.org ABCD-EFGH-JKLM-NPQR --name "Ace"   # or an invite code
+fleetcomms channels
+fleetcomms join "Op Night/Wing Alpha" --ptt space       # hold space to talk, q to leave
+fleetcomms join "Op Night/Command net" --listen-only    # monitor
+fleetcomms invite --role guest --hours 48               # Fleet command and Org admins
+```
+
+Push-to-talk currently reads the terminal, so it works while the terminal has focus. Push-to-talk while the game has focus (Raw Input and HOTAS) is build step 3.
+
+## Develop
+
+```sh
+cargo test          # shared types and server, including an end-to-end login test against a fake Discord
+cargo build -p fleetcomms-client   # needs clang 21+ on Linux for libwebrtc; Windows builds with MSVC
+```
+
+Licensed under the GNU GPL v3.

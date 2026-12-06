@@ -1,0 +1,88 @@
+# Fleetcomms build plan
+
+Fleetcomms is a voice and chat platform for a Star Citizen org that runs beside
+Discord instead of inside it: a self-hosted LiveKit SFU carries the voice, a small
+org server decides who may do what based on the member's Discord roles, and a
+single Rust executable on each PC provides push-to-talk and an in-game overlay.
+The full design is in the project's design document; this file tracks how it
+gets built.
+
+## Repository layout
+
+| Path | What it is |
+| --- | --- |
+| `crates/fleetcomms-proto` | Types shared by server and client: app roles, API requests and responses, key fingerprints. |
+| `crates/fleetcomms-server` | Org server (axum + SQLite): Discord login, role mapping, invite codes, sessions, LiveKit tokens, membership bot, audit log. |
+| `crates/fleetcomms-client` | Desktop client. Today a command-line program; grows into the overlay app. |
+| `deploy/` | Docker Compose for one VPS: LiveKit, org server, Caddy for HTTPS. |
+| `.github/workflows/ci.yml` | Tests the server on Linux, builds the client on Windows and uploads `fleetcomms.exe`. |
+
+## Milestones
+
+Steps follow the design's build order. Steps 1 to 4 already beat the current
+launcher; steps 5 to 7 make it a real Discord replacement.
+
+### Step 1: LiveKit and a command-line client with push-to-talk — **in this PR**
+
+- [x] Docker Compose for LiveKit, the org server and Caddy on one VPS.
+- [x] `fleetcomms join "Op Night/Wing Alpha"`: joins a group's LiveKit room, publishes the microphone muted, unmutes while the PTT key is held.
+- [x] Audio through the LiveKit SDK's platform audio (WebRTC audio device module: WASAPI on Windows, with WebRTC echo cancellation, noise suppression and gain control). Remote voices play automatically.
+- [x] Roster, join and leave, and active-speaker lines in the terminal.
+- [ ] Try it end to end against a real VPS (needs the Discord app, domains and secrets).
+
+### Step 2: Discord login, role mapping, membership bot, invite codes — **in this PR**
+
+- [x] Login flow from the design: browser → org server → Discord consent (`identify`, `guilds.members.read`) → callback on the server → membership check in the org guild only → one-time code to the client's `127.0.0.1` listener, checked against `state` → org session + refresh token.
+- [x] Device key: Ed25519 key generated on first login, proven with a signature, bound to the account; fingerprint shown to the user and put in LiveKit participant metadata. A changed key is allowed but audited.
+- [x] Discord role ids map to the five app roles in `fleetcomms.toml`; highest wins; unmapped members are refused or get a configurable role.
+- [x] Refresh re-checks roles with the bot token, so promotions apply at the next refresh. If Discord is down, the last role snapshot is used.
+- [x] Membership bot (serenity gateway): on leave, ban, or losing all mapped roles it disables the account, revokes sessions and removes the user from every LiveKit room. Demotions end sessions immediately; promotions wait for refresh.
+- [x] Invite codes: single use, carry a role and expiry; Fleet command may invite up to Member, Org admins anything. `fleetcomms-server invite --role org_admin` creates break-glass admins from the VPS shell.
+- [x] Per-group LiveKit tokens with role-based grants (Guests listen-only unless the group is open to guests; anyone may ask for listen-only to monitor).
+- [x] Audit log of logins, role changes, invites, channels and removals, readable by Org admins.
+- [ ] Optional RSI handle check (code in the RSI profile bio).
+
+### Step 3: Raw Input and HID push-to-talk
+
+- Replace terminal PTT with Raw Input (`RegisterRawInputDevices` + `RIDEV_INPUTSINK`) for keyboard and mouse, and raw HID for joysticks (VIRPIL buttons beyond 32).
+- Input thread drops unbound events; nothing is stored.
+- Bindings saved in the client config; a "press the button you want" binder.
+
+### Step 4: Overlay roster with speaking indicators
+
+- Win32 layered, click-through, topmost, no-activate tool window drawn with DirectComposition + Direct2D/DirectWrite (`windows-rs`).
+- Roster with speaking highlights from LiveKit active-speaker events plus local mic level.
+- Optional `WDA_EXCLUDEFROMCAPTURE` toggle for streamers. Borderless windowed required.
+
+### Step 5: Groups with per-net PTT and the Fleet command admin panel
+
+- Group membership (primary group, monitored groups) stored on the server; tokens only for assigned groups.
+- Several rooms open at once: PTT 1 own group, PTT 2 command net, PTT 3 channel broadcast; monitored groups quieter and panned.
+- Server-to-client control messages to move members between groups in under a second.
+- Admin panel: create, lock, dissolve groups; drag members; appoint group leads; mute and kick; op templates.
+- Channel ownership ("channels they run") for Fleet command.
+
+### Step 6: Chat groups
+
+- Chat service over WebSocket; chat groups created with voice groups; announcements, org, channel, command, ad-hoc and DMs.
+- Overlay interactive-mode hotkey for typing; canned HOTAS messages; optional text-to-speech.
+- Pins, slow mode, retention, archive.
+
+### Step 7: Encryption, signing, updates
+
+- LiveKit end-to-end encryption, first with a per-room key, then MLS (`openmls`) groups per voice and chat group so keys rotate when members leave.
+- Protect the device key and session with DPAPI on Windows.
+- Code signing (Azure Trusted Signing, if available to individuals in Belgium) and a signature-checking auto-updater.
+
+## Decisions taken while building
+
+- **Audio stack:** the design names `cpal` plus WebRTC's audio processing. The LiveKit Rust SDK (0.12) now ships `PlatformAudio`, which drives WASAPI through WebRTC's own audio device module with echo cancellation, noise suppression and gain control built in. Step 1 uses it; `cpal` comes back only if step 4 needs raw mic levels the SDK doesn't expose. MMCSS "Pro Audio" registration is still to check against the SDK's audio thread.
+- **Session tokens:** HS256 JWTs (10 minutes) whose session id is checked on every request, so revocation is immediate; refresh tokens are single use and stored hashed.
+- **Until step 5,** any non-guest may talk in any group; group assignment arrives with the admin panel.
+- **Linux client builds** need clang 21 because of the prebuilt libwebrtc; CI builds the client on Windows, its target.
+
+## Open questions
+
+- Domains for the org server and LiveKit, and the VPS size (LiveKit wants roughly 1 vCPU per ~50 concurrent voice users).
+- Which Discord role ids map to which app roles (fill in `deploy/fleetcomms.toml`).
+- Whether members with no mapped role should get Guest or be refused.

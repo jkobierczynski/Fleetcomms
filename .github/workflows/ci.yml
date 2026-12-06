@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  server:
+    name: Server and shared types (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy -p fleetcomms-proto -p fleetcomms-server --all-targets -- -D warnings
+      - run: cargo test -p fleetcomms-proto -p fleetcomms-server
+
+  client:
+    name: Client (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy -p fleetcomms-client --all-targets -- -D warnings
+      - run: cargo test -p fleetcomms-client
+      - run: cargo build -p fleetcomms-client --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fleetcomms-windows
+          path: target/release/fleetcomms.exe

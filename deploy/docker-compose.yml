@@ -1,0 +1,41 @@
+# Fleetcomms on one VPS: LiveKit (voice), the org server (Discord login, roles,
+# tokens) and Caddy (HTTPS for both). Everything uses host networking because
+# LiveKit needs a wide UDP port range and that is simplest on the host.
+#
+#   cp .env.example .env            # fill in the secrets
+#   cp fleetcomms.example.toml fleetcomms.toml   # fill in ids and domains
+#   edit Caddyfile and livekit.yaml for your domains
+#   docker compose up -d
+services:
+  livekit:
+    image: livekit/livekit-server:v1.13
+    command: --config /etc/livekit.yaml
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      # "key: secret" — must match livekit.api_key in fleetcomms.toml.
+      LIVEKIT_KEYS: "fleetcomms: ${FLEETCOMMS_LIVEKIT_API_SECRET}"
+    volumes:
+      - ./livekit.yaml:/etc/livekit.yaml:ro
+
+  fleetcomms:
+    build: ..
+    network_mode: host
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - ./fleetcomms.toml:/etc/fleetcomms/fleetcomms.toml:ro
+      - ./data:/data
+
+  caddy:
+    image: caddy:2
+    network_mode: host
+    restart: unless-stopped
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  caddy_data:
+  caddy_config:

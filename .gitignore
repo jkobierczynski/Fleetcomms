@@ -1,0 +1,7 @@
+/target
+deploy/.env
+deploy/fleetcomms.toml
+deploy/data/
+*.db
+*.db-shm
+*.db-wal
