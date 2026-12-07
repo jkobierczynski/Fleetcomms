@@ -85,8 +85,9 @@ impl Voice {
                 vec![]
             },
             can_subscribe: Some(true),
-            // Data channel carries control messages and, later, chat.
-            can_publish_data: Some(true),
+            // Nothing uses the data channel (chat and control go through the
+            // org server), so nobody may publish on it.
+            can_publish_data: Some(false),
             can_update_own_metadata: Some(false),
             ..Default::default()
         };
@@ -153,7 +154,7 @@ impl Voice {
         let permission = livekit_protocol::ParticipantPermission {
             can_subscribe: true,
             can_publish: talk,
-            can_publish_data: true,
+            can_publish_data: false,
             can_publish_sources: if talk {
                 vec![livekit_protocol::TrackSource::Microphone as i32]
             } else {
@@ -254,5 +255,6 @@ mod tests {
         assert_eq!(claims.video.room, "fc_g");
         assert!(claims.video.room_join);
         assert_eq!(claims.video.can_publish, Some(false));
+        assert_eq!(claims.video.can_publish_data, Some(false));
     }
 }

@@ -22,7 +22,7 @@ serde.workspace = true
 serde_json.workspace = true
 serenity = { version = "0.12", default-features = false, features = ["client", "gateway", "model", "rustls_backend"] }
 sha2.workspace = true
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
 thiserror.workspace = true
 tokio.workspace = true
 toml.workspace = true

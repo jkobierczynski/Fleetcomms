@@ -135,6 +135,19 @@ Part 2, end-to-end encryption:
 - [x] Chat messages, captions and pictures sealed with the epoch's chat key (AES-256-GCM, bound to room, group and epoch) and stored sealed; the server refuses plain text in an encrypted room. Members read history from their join onward.
 - [ ] Test on Windows: voice between two PCs, and someone leaving a group while others talk.
 
+### Security hardening (after step 7, from the security assessment)
+
+- [x] Voice passes cannot publish data messages.
+- [x] Updater streams the download to `fleetcomms.new.exe` with a size cap and a running hash; small files (manifest, signature) are capped at 64 KB.
+- [x] Rate limits (token buckets per IP for sign-in, per account for the rest, separate buckets for chat and pictures), a cap on event sockets per account, small WebSocket frames and a flood check on inbound socket messages.
+- [x] Without a bot, roles are re-checked every 15 minutes with the sign-in's Discord token (sealed in `discord_tokens`, refreshed when it expires); the session ends after 24 hours without an answer from Discord (decided by Jurgen, 2026-12-07).
+- [x] Request logs without query strings; expired MLS key packages and welcomes pruned hourly.
+- [x] sqlx 0.9 and a `cargo update`; `cargo audit` in CI with documented ignores; Actions pinned to commits, read-only workflow permissions.
+- [ ] Device approval: a new device is trusted as soon as it signs in. Approving devices from an existing one (or by an admin) needs a design choice.
+- [ ] Encrypted database backups and a retention period for chat history.
+- [ ] Fuzzing of the parsers (MLS messages, manifests) and an SBOM in releases.
+- [ ] Authenticode certificate (see step 7).
+
 ## Decisions taken while building
 
 - **Audio stack:** the design names `cpal` plus WebRTC's audio processing. The LiveKit Rust SDK (0.12) now ships `PlatformAudio`, which drives WASAPI through WebRTC's own audio device module with echo cancellation, noise suppression and gain control built in. Step 1 uses it; `cpal` comes back only if step 4 needs raw mic levels the SDK doesn't expose. MMCSS "Pro Audio" registration is still to check against the SDK's audio thread.

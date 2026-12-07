@@ -62,9 +62,19 @@ struct DiscordError {
     code: u64,
 }
 
-#[derive(Deserialize)]
-struct TokenResponse {
-    access_token: String,
+/// A Discord user's OAuth tokens.
+#[derive(Debug, Clone, serde::Serialize, Deserialize)]
+pub struct UserTokens {
+    pub access_token: String,
+    #[serde(default)]
+    pub refresh_token: Option<String>,
+    /// Seconds the access token lasts (Discord: about a week).
+    #[serde(default = "a_day")]
+    pub expires_in: u64,
+}
+
+fn a_day() -> u64 {
+    86_400
 }
 
 impl Discord {
@@ -108,24 +118,38 @@ impl Discord {
         u.into()
     }
 
-    /// Exchange the authorization code for a user access token.
-    pub async fn exchange_code(&self, code: &str) -> Result<String> {
+    /// Exchange the authorization code for the user's tokens.
+    pub async fn exchange_code(&self, code: &str) -> Result<UserTokens> {
+        self.token(&[
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("redirect_uri", &self.redirect_uri),
+        ])
+        .await
+    }
+
+    /// New tokens for a user whose access token ran out.
+    pub async fn refresh_user_token(&self, refresh_token: &str) -> Result<UserTokens> {
+        self.token(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh_token),
+        ])
+        .await
+    }
+
+    async fn token(&self, form: &[(&str, &str)]) -> Result<UserTokens> {
         let resp = self
             .http
             .post(format!("{}/oauth2/token", self.api_base))
             .basic_auth(&self.cfg.client_id, Some(&self.cfg.client_secret))
-            .form(&[
-                ("grant_type", "authorization_code"),
-                ("code", code),
-                ("redirect_uri", &self.redirect_uri),
-            ])
+            .form(form)
             .send()
             .await
             .context("contacting Discord")?;
         if !resp.status().is_success() {
-            bail!("Discord token exchange failed: {}", resp.status());
+            bail!("Discord token request failed: {}", resp.status());
         }
-        Ok(resp.json::<TokenResponse>().await?.access_token)
+        Ok(resp.json::<UserTokens>().await?)
     }
 
     /// The logged-in user's member object in the org guild, using their own token.

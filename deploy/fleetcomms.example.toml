@@ -53,3 +53,21 @@ api_url = "http://127.0.0.1:7880"
 api_key = "fleetcomms"
 # Join grants only need to last until the client connects.
 token_ttl_secs = 120
+
+# Rate limits (all optional; these are the defaults except trust_forwarded_for).
+[limits]
+# Caddy runs on the same host and passes the visitor's address in X-Forwarded-For.
+# Only trusted when the request comes from 127.0.0.1; leave false without a proxy.
+trust_forwarded_for = true
+# Sign-in and token refresh, per IP address: requests per minute and burst.
+auth_per_minute = 20
+auth_burst = 30
+# Everything else, per account.
+api_per_minute = 600
+api_burst = 300
+chat_per_minute = 30
+chat_burst = 20
+pictures_per_minute = 4
+pictures_burst = 5
+# Open event sockets per account (one per running Fleetcomms process).
+sockets_per_account = 8

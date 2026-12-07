@@ -10,8 +10,10 @@ pub mod config;
 pub mod db;
 pub mod discord;
 pub mod error;
+pub mod limits;
 pub mod mls;
 pub mod plan;
+pub mod recheck;
 pub mod routes;
 pub mod voice;
 
@@ -47,6 +49,10 @@ pub struct AppState {
     pub events: tokio::sync::broadcast::Sender<(Audience, fleetcomms_proto::ServerEvent)>,
     locks: UserLocks,
     online: Online,
+    /// Rate-limit buckets (see `limits`).
+    pub buckets: limits::Buckets,
+    /// Live-update connections per account.
+    sockets: Online,
 }
 
 impl AppState {
@@ -64,6 +70,8 @@ impl AppState {
             events: tokio::sync::broadcast::channel(256).0,
             locks: Default::default(),
             online: Default::default(),
+            buckets: Default::default(),
+            sockets: Default::default(),
         })
     }
 
@@ -112,6 +120,21 @@ impl AppState {
             online: self.online.clone(),
             user_id: user_id.to_string(),
         }
+    }
+
+    /// Count a live-update connection; `None` when the account already has
+    /// as many as `limits.sockets_per_account`.
+    pub fn socket_opened(&self, user_id: &str) -> Option<OnlineGuard> {
+        let mut map = self.sockets.lock().expect("lock poisoned");
+        let n = map.entry(user_id.to_string()).or_default();
+        if *n >= self.cfg.limits.sockets_per_account {
+            return None;
+        }
+        *n += 1;
+        Some(OnlineGuard {
+            online: self.sockets.clone(),
+            user_id: user_id.to_string(),
+        })
     }
 
     pub fn user_lock(&self, discord_id: &str) -> Arc<tokio::sync::Mutex<()>> {

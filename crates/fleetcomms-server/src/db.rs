@@ -601,9 +601,9 @@ pub async fn list_channels(db: &Db) -> Result<Vec<Channel>> {
     let chans = sqlx::query("SELECT id, name, voice_activation FROM channels ORDER BY created_at")
         .fetch_all(db)
         .await?;
-    let groups = sqlx::query(&format!(
+    let groups = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {GROUP_COLS} FROM groups ORDER BY kind = 'squad', created_at, name"
-    ))
+    )))
     .fetch_all(db)
     .await?;
     let mut out = Vec::new();
@@ -634,9 +634,9 @@ pub async fn get_channel(db: &Db, channel_id: &str) -> Result<Option<Channel>> {
     else {
         return Ok(None);
     };
-    let groups = sqlx::query(&format!(
+    let groups = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {GROUP_COLS} FROM groups WHERE channel_id = ? ORDER BY kind = 'squad', created_at, name"
-    ))
+    )))
     .bind(channel_id)
     .fetch_all(db)
     .await?;
@@ -748,10 +748,12 @@ pub async fn apply_template(
 }
 
 pub async fn get_group(db: &Db, group_id: &str) -> Result<Option<(Group, String)>> {
-    let row = sqlx::query(&format!("SELECT {GROUP_COLS} FROM groups WHERE id = ?"))
-        .bind(group_id)
-        .fetch_optional(db)
-        .await?;
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {GROUP_COLS} FROM groups WHERE id = ?"
+    )))
+    .bind(group_id)
+    .fetch_optional(db)
+    .await?;
     Ok(match row {
         Some(g) => Some((row_to_group(&g)?, g.try_get("channel_id")?)),
         None => None,

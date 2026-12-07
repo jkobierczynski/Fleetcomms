@@ -27,6 +27,11 @@ async fn fake_discord(roles: Roles) -> String {
             StatusCode::NOT_FOUND,
             axum::Json(json!({"message": "Unknown Guild", "code": 10004})),
         ),
+        // Discord down.
+        Some(rs) if rs == ["down"] => (
+            StatusCode::BAD_GATEWAY,
+            axum::Json(json!({"message": "down", "code": 0})),
+        ),
         Some(rs) => (
             StatusCode::OK,
             axum::Json(json!({
@@ -106,6 +111,7 @@ fn config() -> Config {
             api_secret: "lksecret-lksecret-lksecret-lksecret".into(),
             token_ttl_secs: 600,
         },
+        limits: Default::default(),
     }
 }
 
@@ -1943,4 +1949,107 @@ async fn encryption_groups_follow_who_may_read() {
         .json("GET", "/chat/rooms/org/messages", Some(&a.token), None)
         .await;
     assert!(hist.iter().any(|x| x.sealed.as_ref() == Some(&sealed)));
+}
+
+/// A server without a bot token, and its database.
+async fn setup_without_bot(roles: Roles) -> (Api, fleetcomms_server::db::Db) {
+    let base = fake_discord(roles).await;
+    let mut cfg = config();
+    cfg.discord.bot_token = String::new();
+    let mut state = AppState::new(cfg).await.unwrap();
+    state.discord =
+        Discord::new(state.cfg.discord.clone(), state.cfg.redirect_uri()).with_api_base(base);
+    let db = state.db.clone();
+    (
+        Api {
+            app: routes::router(state),
+        },
+        db,
+    )
+}
+
+/// Pretend the roles were last confirmed this many minutes ago.
+async fn roles_checked_ago(db: &fleetcomms_server::db::Db, minutes: i64) {
+    sqlx::query("UPDATE users SET role_checked_at = ? WHERE id = 'discord:42'")
+        .bind(fleetcomms_server::db::stamp() - minutes * 60 * 1000)
+        .execute(db)
+        .await
+        .unwrap();
+}
+
+async fn refresh(api: &Api, token: &str) -> (StatusCode, Option<SessionResponse>) {
+    let (status, body, _) = api
+        .call(
+            "POST",
+            "/auth/refresh",
+            None,
+            Some(json!({"refresh_token": token})),
+        )
+        .await;
+    (status, serde_json::from_slice(&body).ok())
+}
+
+#[tokio::test]
+async fn without_a_bot_roles_are_rechecked_with_the_sign_in_token() {
+    let roles: Roles = Arc::new(Mutex::new(Some(vec!["1"])));
+    let (api, db) = setup_without_bot(roles.clone()).await;
+    let s = discord_login(&api, &SigningKey::from_bytes(&[5u8; 32])).await;
+    assert_eq!(s.user.role, AppRole::OrgAdmin);
+
+    // Within 15 minutes nothing is asked: a demotion waits.
+    *roles.lock().unwrap() = Some(vec!["2"]);
+    let (status, s2) = refresh(&api, &s.refresh_token).await;
+    assert_eq!(status, StatusCode::OK);
+    let s2 = s2.unwrap();
+    assert_eq!(s2.user.role, AppRole::OrgAdmin);
+    // After 15 minutes the stored token asks Discord again.
+    roles_checked_ago(&db, 16).await;
+    let (_, s3) = refresh(&api, &s2.refresh_token).await;
+    let s3 = s3.unwrap();
+    assert_eq!(s3.user.role, AppRole::Member);
+
+    // Discord down: the last roles hold for a day...
+    *roles.lock().unwrap() = Some(vec!["down"]);
+    roles_checked_ago(&db, 60).await;
+    let (status, s4) = refresh(&api, &s3.refresh_token).await;
+    assert_eq!(status, StatusCode::OK);
+    // ...and not longer.
+    roles_checked_ago(&db, 25 * 60).await;
+    let (status, _) = refresh(&api, &s4.unwrap().refresh_token).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Signing in again works; leaving the Discord server ends access.
+    *roles.lock().unwrap() = Some(vec!["2"]);
+    let s5 = discord_login(&api, &SigningKey::from_bytes(&[5u8; 32])).await;
+    *roles.lock().unwrap() = None;
+    roles_checked_ago(&db, 16).await;
+    let (status, _) = refresh(&api, &s5.refresh_token).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn chat_posts_are_rate_limited() {
+    let roles: Roles = Arc::new(Mutex::new(Some(vec!["1"])));
+    let api = setup(roles).await;
+    let admin = discord_login(&api, &SigningKey::from_bytes(&[9u8; 32]))
+        .await
+        .access_token;
+    let mut limited = 0;
+    for i in 0..25 {
+        let (status, _, _) = api
+            .call(
+                "POST",
+                "/chat/rooms/announcements/messages",
+                Some(&admin),
+                Some(json!({"body": format!("m{i}")})),
+            )
+            .await;
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            limited += 1;
+        }
+    }
+    assert!(
+        limited >= 4,
+        "the burst is 20 messages; {limited} were refused"
+    );
 }
