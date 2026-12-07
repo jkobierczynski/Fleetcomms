@@ -1,10 +1,10 @@
 [workspace]
 resolver = "3"
-members = ["crates/fleetcomms-proto", "crates/fleetcomms-input", "crates/fleetcomms-overlay", "crates/fleetcomms-server", "crates/fleetcomms-client"]
+members = ["crates/fleetcomms-proto", "crates/fleetcomms-input", "crates/fleetcomms-overlay", "crates/fleetcomms-server", "crates/fleetcomms-client", "crates/fleetcomms-release"]
 # The client links libwebrtc, which on Linux needs clang 21+. Plain `cargo build`
 # and `cargo test` cover the server; build the client with `-p fleetcomms-client`
 # (CI builds it on Windows, its target platform).
-default-members = ["crates/fleetcomms-proto", "crates/fleetcomms-input", "crates/fleetcomms-overlay", "crates/fleetcomms-server"]
+default-members = ["crates/fleetcomms-proto", "crates/fleetcomms-input", "crates/fleetcomms-overlay", "crates/fleetcomms-server", "crates/fleetcomms-release"]
 
 [workspace.package]
 version = "0.1.0"

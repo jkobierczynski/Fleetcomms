@@ -13,6 +13,7 @@ mod login;
 mod panel;
 mod ptt;
 mod store;
+mod update;
 mod voice;
 
 use anyhow::{Result, bail};
@@ -253,6 +254,12 @@ enum Cmd {
         #[arg(long)]
         headphones: Option<String>,
     },
+    /// Update Fleetcomms to the newest signed release.
+    Update {
+        /// Only say whether there is one.
+        #[arg(long)]
+        check: bool,
+    },
     /// Sign out and end this device's session on the server.
     Logout {
         /// Only forget the session on this PC (when the server is unreachable).
@@ -273,6 +280,7 @@ async fn main() -> Result<()> {
         .with_writer(std::io::stderr)
         .init();
 
+    update::clean_up();
     let Some(cmd) = Cli::parse().cmd else {
         detach_console();
         return app::run().await;
@@ -556,6 +564,22 @@ async fn main() -> Result<()> {
             .await?
         }
         Cmd::Devices { mic, headphones } => devices(mic, headphones)?,
+        Cmd::Update { check } => match update::check().await? {
+            None => println!("Fleetcomms {} is the newest version.", update::CURRENT),
+            Some(m) if check => println!(
+                "Fleetcomms {} is out (you have {}). `fleetcomms update` installs it.",
+                m.version,
+                update::CURRENT
+            ),
+            Some(m) => {
+                println!("Downloading Fleetcomms {}...", m.version);
+                update::install(&m).await?;
+                println!(
+                    "Updated to {}: its signature and contents were checked. Start Fleetcomms again to use it.",
+                    m.version
+                );
+            }
+        },
         Cmd::Template { cmd } => admin::template(&mut api::Api::resume().await?, cmd).await?,
         Cmd::Logout { local } => {
             if local {

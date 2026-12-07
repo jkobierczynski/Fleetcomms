@@ -40,5 +40,6 @@ url = "2"
 [target.'cfg(windows)'.dependencies]
 # The panel's "Picture..." file dialog.
 rfd = "0.15"
-# Closing the console window when the app is started by a double-click.
-windows-sys = { version = "0.101", features = ["Win32_System_Console"] }
+# Closing the console window when the app is started by a double-click, and
+# sealing the device key and session with DPAPI.
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Console"] }

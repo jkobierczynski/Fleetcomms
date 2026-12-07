@@ -119,9 +119,18 @@ Part 3 (requested after part 2):
 
 ### Step 7: Encryption, signing, updates
 
-- LiveKit end-to-end encryption, first with a per-room key, then MLS (`openmls`) groups per voice and chat group so keys rotate when members leave.
-- Protect the device key and session with DPAPI on Windows.
-- Code signing (Azure Trusted Signing, if available to individuals in Belgium) and a signature-checking auto-updater.
+Part 1, protection and updates:
+
+- [x] The device key and session are sealed with DPAPI on Windows (current user, with Fleetcomms' own entropy); older plain files are read and sealed on the next write.
+- [x] Signed updates: `fleetcomms-release keygen/sign/verify`, an Ed25519 signature over `latest.json` (version, file, size, SHA-256) with a fixed context string; the public key is built into the client from the `FLEETCOMMS_UPDATE_KEY` variable. The updater follows only HTTPS redirects to GitHub, checks signature, size and hash, then moves the running program aside and puts the new one in place; the old one is removed on the next start. "Update to x.y.z" in the app, `fleetcomms update [--check]`.
+- [x] Release workflow on `v*` tags: tag must match the Cargo version, optional Authenticode signing with a PFX from secrets, then the signed manifest and the GitHub release.
+- [ ] Authenticode certificate: Azure Artifact Signing is open to organizations in the EU but not to individuals (January 2026); the alternatives are SignPath's free signing for open-source projects or a bought certificate.
+
+Part 2, end-to-end encryption:
+
+- [ ] MLS (`openmls`) groups per voice group and chat; the org server only stores and relays key packages, commits and welcomes, so keys rotate when members leave and the server never holds them.
+- [ ] LiveKit end-to-end encryption of voice with a key exported from the group's MLS epoch.
+- [ ] Chat messages and pictures encrypted with the epoch's key and stored encrypted; members read history from their join onward.
 
 ## Decisions taken while building
 

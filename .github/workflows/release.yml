@@ -1,0 +1,85 @@
+name: Release
+
+# Push a tag like v0.2.0 (matching the version in Cargo.toml) to publish a
+# release that the app's updater offers. Needs, in the repository settings:
+#   - secret   FLEETCOMMS_UPDATE_SIGNING_KEY  (from `cargo run -p fleetcomms-release -- keygen`)
+#   - variable FLEETCOMMS_UPDATE_KEY          (the public half)
+# Optional Authenticode signing, used when both are set:
+#   - secret   WINDOWS_CERT_PFX_BASE64, WINDOWS_CERT_PASSWORD
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build the Windows program
+    runs-on: windows-latest
+    env:
+      HAS_CERT: ${{ secrets.WINDOWS_CERT_PFX_BASE64 != '' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Tag matches the version
+        shell: bash
+        run: |
+          v=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          if [ "v$v" != "$GITHUB_REF_NAME" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match version $v in Cargo.toml"; exit 1
+          fi
+          if [ -z "$FLEETCOMMS_UPDATE_KEY" ]; then
+            echo "Set the repository variable FLEETCOMMS_UPDATE_KEY first"; exit 1
+          fi
+        env:
+          FLEETCOMMS_UPDATE_KEY: ${{ vars.FLEETCOMMS_UPDATE_KEY }}
+      - run: cargo build -p fleetcomms-client --release
+        env:
+          FLEETCOMMS_UPDATE_KEY: ${{ vars.FLEETCOMMS_UPDATE_KEY }}
+      - name: Authenticode signature (when a certificate is set up)
+        if: env.HAS_CERT == 'true'
+        shell: pwsh
+        env:
+          CERT: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: |
+          $pfx = Join-Path $env:RUNNER_TEMP "cert.pfx"
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:CERT))
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          & $signtool.FullName sign /fd sha256 /tr http://timestamp.digicert.com /td sha256 /f $pfx /p $env:CERT_PASSWORD target\release\fleetcomms.exe
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Remove-Item $pfx
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fleetcomms-windows
+          path: target/release/fleetcomms.exe
+
+  publish:
+    name: Sign the update and publish
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/download-artifact@v4
+        with:
+          name: fleetcomms-windows
+          path: dist
+      - name: Sign latest.json
+        env:
+          FLEETCOMMS_UPDATE_SIGNING_KEY: ${{ secrets.FLEETCOMMS_UPDATE_SIGNING_KEY }}
+          FLEETCOMMS_UPDATE_KEY: ${{ vars.FLEETCOMMS_UPDATE_KEY }}
+        run: |
+          test -n "$FLEETCOMMS_UPDATE_SIGNING_KEY" || { echo "Set the secret FLEETCOMMS_UPDATE_SIGNING_KEY first"; exit 1; }
+          cargo run -q -p fleetcomms-release -- sign dist/fleetcomms.exe --version "${GITHUB_REF_NAME#v}" --out dist
+          # The public key in the program must match the signing key.
+          cargo run -q -p fleetcomms-release -- verify dist/fleetcomms.exe --dir dist
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/fleetcomms.exe dist/latest.json dist/latest.json.sig --title "Fleetcomms ${GITHUB_REF_NAME#v}" --generate-notes
