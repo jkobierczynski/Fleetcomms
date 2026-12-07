@@ -195,6 +195,7 @@ impl Device {
         MlsGroupCreateConfig::builder()
             .ciphersuite(SUITE)
             .use_ratchet_tree_extension(true)
+            .wire_format_policy(PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
             .build()
     }
 
@@ -233,6 +234,21 @@ impl Device {
                 g.members()
                     .map(|m| {
                         String::from_utf8_lossy(m.credential.serialized_content()).into_owned()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The group's members by leaf index.
+    pub fn leaves(&self, group: &str) -> Vec<(u32, String)> {
+        self.groups
+            .get(group)
+            .map(|g| {
+                g.members()
+                    .map(|m| {
+                        let id = String::from_utf8_lossy(m.credential.serialized_content());
+                        (m.index.u32(), id.into_owned())
                     })
                     .collect()
             })
@@ -347,6 +363,7 @@ impl Device {
         };
         let config = MlsGroupJoinConfig::builder()
             .use_ratchet_tree_extension(true)
+            .wire_format_policy(PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
             .build();
         let g = StagedWelcome::new_from_welcome(&self.provider, &config, w, None)
             .map_err(|e| anyhow!("welcome: {e:?}"))?
@@ -423,6 +440,108 @@ pub fn check_key_package(bytes: &[u8], identity: &str, public_key: &[u8]) -> Res
         bail!("the key package is not signed with this device's key");
     }
     Ok(())
+}
+
+/// What a commit does, as the delivery service reads it. Commits travel as
+/// MLS public messages (handshake messages are not encrypted): the server is
+/// not in the group, but it must see who is added and removed so that its
+/// member list follows the real group. Members check the commit's signature
+/// and the rest when they apply it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitInfo {
+    /// Leaf index of the member who made the commit.
+    pub sender: u32,
+    /// Key packages added, byte for byte, in the commit's order.
+    pub adds: Vec<Vec<u8>>,
+    /// Leaf indexes removed.
+    pub removes: Vec<u32>,
+}
+
+/// Read a commit for `group` at `epoch`. Only commits from a member, with
+/// inline Add and Remove proposals (and the committer's own path), pass.
+pub fn read_commit(bytes: &[u8], group: &str, epoch: u64) -> Result<CommitInfo> {
+    use openmls::prelude::tls_codec::VLBytes;
+    // The whole message must be well formed.
+    match message_in(bytes)?.extract() {
+        MlsMessageBodyIn::PublicMessage(_) => {}
+        _ => bail!("a commit must be an unencrypted MLS handshake message"),
+    }
+    fn de<T: TlsDeserialize>(r: &mut &[u8]) -> Result<T> {
+        T::tls_deserialize(r).map_err(|e| anyhow!("decoding the commit: {e}"))
+    }
+    let r = &mut &bytes[..];
+    if de::<u16>(r)? != 1 {
+        bail!("unknown MLS version");
+    }
+    if de::<u16>(r)? != 1 {
+        bail!("a commit must be an unencrypted MLS handshake message");
+    }
+    if de::<VLBytes>(r)?.as_slice() != group.as_bytes() {
+        bail!("the commit is for another group");
+    }
+    if de::<u64>(r)? != epoch {
+        bail!("the commit is for another epoch");
+    }
+    // Sender: 1 = member, then its leaf index.
+    if de::<u8>(r)? != 1 {
+        bail!("the commit is not from a member");
+    }
+    let sender = de::<u32>(r)?;
+    let _authenticated_data = de::<VLBytes>(r)?;
+    // Content type 3 = commit.
+    if de::<u8>(r)? != 3 {
+        bail!("not a commit");
+    }
+    let proposals = de::<VLBytes>(r)?;
+    let p = &mut proposals.as_slice();
+    let mut info = CommitInfo {
+        sender,
+        adds: Vec::new(),
+        removes: Vec::new(),
+    };
+    while !p.is_empty() {
+        // 1 = the proposal itself (2 would be a reference to one sent before).
+        if de::<u8>(p)? != 1 {
+            bail!("the commit refers to proposals sent separately");
+        }
+        match de::<u16>(p)? {
+            // Add
+            1 => {
+                let start = *p;
+                de::<KeyPackageIn>(p)?;
+                info.adds.push(start[..start.len() - p.len()].to_vec());
+            }
+            // Remove
+            3 => info.removes.push(de::<u32>(p)?),
+            other => bail!("the commit holds a proposal of type {other}"),
+        }
+    }
+    Ok(info)
+}
+
+/// The key package reference a welcome names its new member by.
+pub fn key_package_ref(key_package: &[u8]) -> Result<Vec<u8>> {
+    let crypto = RustCrypto::default();
+    let kp = KeyPackageIn::tls_deserialize_exact(key_package)
+        .map_err(|e| anyhow!("decoding a key package: {e}"))?
+        .validate(&crypto, ProtocolVersion::Mls10)
+        .map_err(|e| anyhow!("invalid key package: {e:?}"))?;
+    let r = kp
+        .hash_ref(&crypto)
+        .map_err(|e| anyhow!("key package reference: {e:?}"))?;
+    Ok(r.as_slice().to_vec())
+}
+
+/// The key package references a welcome is for.
+pub fn welcome_members(welcome: &[u8]) -> Result<Vec<Vec<u8>>> {
+    match message_in(welcome)?.extract() {
+        MlsMessageBodyIn::Welcome(w) => Ok(w
+            .secrets()
+            .iter()
+            .map(|s| s.new_member().as_slice().to_vec())
+            .collect()),
+        _ => bail!("not a welcome"),
+    }
 }
 
 #[cfg(test)]
@@ -540,5 +659,75 @@ mod tests {
             a.key("c_1", Purpose::Chat).unwrap(),
             b.key("c_1", Purpose::Chat).unwrap()
         );
+    }
+
+    /// The leaf a new member gets: the leftmost one nobody holds.
+    fn next_leaf(taken: &[u32]) -> u32 {
+        (0..).find(|l| !taken.contains(l)).unwrap()
+    }
+
+    #[test]
+    fn the_server_reads_what_a_commit_really_does() {
+        let (mut a, _) = device("ann/1", 1);
+        let devices: Vec<Device> = (2..6).map(|i| device(&format!("d/{i}"), i).0).collect();
+        a.create("g").unwrap();
+        // The server's own picture of the tree.
+        let mut leaves: Vec<(u32, String)> = vec![(0, "ann/1".into())];
+
+        let kps: Vec<Vec<u8>> = devices.iter().map(|d| d.key_package().unwrap()).collect();
+        let c = a.commit("g", &kps, &[]).unwrap();
+        let info = read_commit(&c.commit, "g", 0).unwrap();
+        assert_eq!(info.sender, 0);
+        assert_eq!(info.adds, kps);
+        assert!(info.removes.is_empty());
+        assert!(read_commit(&c.commit, "g", 1).is_err());
+        assert!(read_commit(&c.commit, "h", 0).is_err());
+        let mut refs = welcome_members(c.welcome.as_ref().unwrap()).unwrap();
+        let mut want: Vec<_> = kps.iter().map(|k| key_package_ref(k).unwrap()).collect();
+        refs.sort();
+        want.sort();
+        assert_eq!(refs, want);
+        a.confirm("g").unwrap();
+        for d in &devices {
+            let taken: Vec<u32> = leaves.iter().map(|l| l.0).collect();
+            leaves.push((next_leaf(&taken), d.identity().to_string()));
+        }
+        let mut real = a.leaves("g");
+        real.sort();
+        leaves.sort();
+        assert_eq!(real, leaves);
+
+        // Take two out and put a new one in, in one commit: the new one
+        // fills the leftmost free leaf.
+        let (e, _) = device("eve/1", 9);
+        let kp = e.key_package().unwrap();
+        let c = a
+            .commit(
+                "g",
+                std::slice::from_ref(&kp),
+                &["d/2".to_string(), "d/4".to_string()],
+            )
+            .unwrap();
+        let info = read_commit(&c.commit, "g", 1).unwrap();
+        let mut removed: Vec<String> = info
+            .removes
+            .iter()
+            .map(|r| leaves.iter().find(|l| l.0 == *r).unwrap().1.clone())
+            .collect();
+        removed.sort();
+        assert_eq!(removed, ["d/2", "d/4"]);
+        assert_eq!(info.adds, [kp]);
+        a.confirm("g").unwrap();
+        leaves.retain(|l| !info.removes.contains(&l.0));
+        let taken: Vec<u32> = leaves.iter().map(|l| l.0).collect();
+        leaves.push((next_leaf(&taken), "eve/1".into()));
+        let mut real = a.leaves("g");
+        real.sort();
+        leaves.sort();
+        assert_eq!(real, leaves);
+
+        // A welcome or a key package is not a commit.
+        assert!(read_commit(c.welcome.as_ref().unwrap(), "g", 1).is_err());
+        assert!(read_commit(&e.key_package().unwrap(), "g", 1).is_err());
     }
 }

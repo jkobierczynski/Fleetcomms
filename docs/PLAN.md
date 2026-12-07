@@ -143,6 +143,7 @@ Part 2, end-to-end encryption:
 - [x] Without a bot, roles are re-checked every 15 minutes with the sign-in's Discord token (sealed in `discord_tokens`, refreshed when it expires); the session ends after 24 hours without an answer from Discord (decided by Jurgen, 2026-12-07).
 - [x] Request logs without query strings; expired MLS key packages and welcomes pruned hourly.
 - [x] sqlx 0.9 and a `cargo update`; `cargo audit` in CI with documented ignores; Actions pinned to commits, read-only workflow permissions.
+- [x] Second assessment, high findings: the server reads each commit (sent as an MLS public message) and checks its adds, removes and sender leaf against the request and its own leaf map before changing members; the welcome must be for exactly the added key packages. Groups made before this are retired (migration 0009) and start their next generation. New chat messages and pictures need the group's current epoch and a sender device in the group.
 - [ ] Device approval: a new device is trusted as soon as it signs in. Approving devices from an existing one (or by an admin) needs a design choice.
 - [ ] Encrypted database backups and a retention period for chat history.
 - [ ] Fuzzing of the parsers (MLS messages, manifests) and an SBOM in releases.

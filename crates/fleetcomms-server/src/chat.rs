@@ -426,12 +426,30 @@ fn row_to_message(r: &sqlx::sqlite::SqliteRow) -> Result<ChatMessage> {
 /// A room with an encryption group takes only messages sealed with its
 /// current group (at an epoch it has reached); a room without one takes
 /// only plain text.
+/// A new message must be sealed with the group's current key, by a device
+/// that is in the group now: old keys only open old messages.
 async fn check_sealed(
     s: &AppState,
     room: &str,
     sealed: Option<&fleetcomms_proto::mls::Sealed>,
+    me: &db::User,
 ) -> ApiResult<()> {
-    match (crate::mls::group_of(&s.db, room).await?, sealed) {
+    let group = crate::mls::group_of(&s.db, room).await?;
+    if let (Some(g), Some(x)) = (&group, sealed)
+        && x.group == g.group_id
+        && x.epoch == g.epoch
+    {
+        let in_group = match crate::mls::identity_of(me) {
+            Some(id) => crate::mls::is_member(&s.db, &g.group_id, &id).await?,
+            None => false,
+        };
+        if !in_group {
+            return Err(ApiError::Forbidden(
+                "this device is not in the chat's encryption group".into(),
+            ));
+        }
+    }
+    match (group, sealed) {
         (None, None) => Ok(()),
         (Some(_), None) => Err(ApiError::BadRequest(
             "this chat is end-to-end encrypted: update Fleetcomms".into(),
@@ -439,7 +457,7 @@ async fn check_sealed(
         (None, Some(_)) => Err(ApiError::Conflict(
             "this chat has no encryption group yet".into(),
         )),
-        (Some(g), Some(x)) if x.group == g.group_id && x.epoch <= g.epoch => Ok(()),
+        (Some(g), Some(x)) if x.group == g.group_id && x.epoch == g.epoch => Ok(()),
         (Some(_), Some(_)) => Err(ApiError::Conflict(
             "the chat's key changed: sync and try again".into(),
         )),
@@ -562,7 +580,7 @@ async fn post_message(
     let me = caller(&s, &c).await?;
     let (room, seat) = room_and_seat(&s, &me, &id).await?;
     let t = check_post(&s, &room, &seat, &me).await?;
-    check_sealed(&s, &room.id, req.sealed.as_ref()).await?;
+    check_sealed(&s, &room.id, req.sealed.as_ref(), &me).await?;
     let body = if req.sealed.is_some() {
         check_sealed_text("the message", &req.body)?;
         req.body.as_str()
@@ -644,7 +662,7 @@ async fn post_picture(
             ));
         }
     };
-    check_sealed(&s, &room.id, sealed.as_ref()).await?;
+    check_sealed(&s, &room.id, sealed.as_ref(), &me).await?;
     // Sealing adds a nonce and a tag.
     let overhead = if sealed.is_some() { 28 } else { 0 };
     let limit = room.max_picture_kb.clamp(1, MAX_PICTURE_KB) as usize * 1024 + overhead;

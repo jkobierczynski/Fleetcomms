@@ -1863,6 +1863,110 @@ async fn encryption_groups_follow_who_may_read() {
     assert_eq!(status, StatusCode::CONFLICT);
     b.mls.discard("org#0").unwrap();
 
+    // The server reads what a commit really does: a request whose lists
+    // differ from the commit is refused, and so is someone else's commit.
+    let post_commit = |token: String, body: serde_json::Value| {
+        let api = &api;
+        async move {
+            api.call("POST", "/mls/rooms/org/commit", Some(&token), Some(body))
+                .await
+                .0
+        }
+    };
+    let b_identity = b.mls.identity().to_string();
+    let update = a.mls.commit("org#0", &[], &[]).unwrap();
+    let says_removal = json!({"group": "org#0", "epoch": 1, "commit": b64(&update.commit),
+        "removes": [b_identity]});
+    assert_eq!(
+        post_commit(a.token.clone(), says_removal).await,
+        StatusCode::BAD_REQUEST,
+        "a removal the commit does not make"
+    );
+    a.mls.discard("org#0").unwrap();
+    let removal = a
+        .mls
+        .commit("org#0", &[], std::slice::from_ref(&b_identity))
+        .unwrap();
+    let hides_removal = json!({"group": "org#0", "epoch": 1, "commit": b64(&removal.commit)});
+    assert_eq!(
+        post_commit(a.token.clone(), hides_removal).await,
+        StatusCode::BAD_REQUEST,
+        "a removal the request leaves out"
+    );
+    assert_eq!(
+        post_commit(
+            b.token.clone(),
+            json!({"group": "org#0", "epoch": 1, "commit": b64(&removal.commit),
+                "removes": [b_identity]})
+        )
+        .await,
+        StatusCode::BAD_REQUEST,
+        "Ann's commit sent by Ben"
+    );
+    a.mls.discard("org#0").unwrap();
+    let stranger = fleetcomms_mls::Device::open("x/1", &[77u8; 32], None).unwrap();
+    let sneaky = a
+        .mls
+        .commit("org#0", &[stranger.key_package().unwrap()], &[])
+        .unwrap();
+    assert_eq!(
+        post_commit(
+            a.token.clone(),
+            json!({"group": "org#0", "epoch": 1, "commit": b64(&sneaky.commit)})
+        )
+        .await,
+        StatusCode::BAD_REQUEST,
+        "an add the request leaves out"
+    );
+    a.mls.discard("org#0").unwrap();
+    let st = a.status(&api, "org").await.unwrap();
+    assert_eq!((st.epoch, st.member), (1, true), "nothing changed");
+
+    // Once the key changes, the old one seals no new messages.
+    let update = a.mls.commit("org#0", &[], &[]).unwrap();
+    assert!(
+        post_commit(
+            a.token.clone(),
+            json!({"group": "org#0", "epoch": 1, "commit": b64(&update.commit)})
+        )
+        .await
+        .is_success()
+    );
+    a.mls.confirm("org#0").unwrap();
+    let (status, _, _) = api
+        .call(
+            "POST",
+            "/chat/rooms/org/messages",
+            Some(&b.token),
+            Some(json!({"body": body, "sealed": sealed})),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "a message sealed with an old key"
+    );
+    b.catch_up(&api, "org", "org#0").await;
+    let (epoch2, key2) = b.mls.key("org#0", Purpose::Chat).unwrap();
+    assert_eq!(epoch2, 2);
+    let sealed2 = mls::Sealed {
+        group: "org#0".into(),
+        epoch: 2,
+    };
+    let body2 = b64(&fleetcomms_mls::seal::seal(
+        &key2,
+        b"o7",
+        &mls::sealed_aad("org", &sealed2, "message"),
+    ));
+    let _: ChatMessage = api
+        .json(
+            "POST",
+            "/chat/rooms/org/messages",
+            Some(&b.token),
+            Some(json!({"body": body2, "sealed": sealed2})),
+        )
+        .await;
+
     // An ad-hoc chat: Ben leaves it, and the next commit takes his device out.
     let wing: String = api
         .json(
@@ -1944,6 +2048,16 @@ async fn encryption_groups_follow_who_may_read() {
         .await;
     let st = a.status(&api, "org").await.unwrap();
     assert_eq!((st.group.as_deref(), st.member), (Some("org#1"), false));
+    // Ann is not in the new group: she cannot post under its key.
+    let (status, _, _) = api
+        .call(
+            "POST",
+            "/chat/rooms/org/messages",
+            Some(&a.token),
+            Some(json!({"body": body, "sealed": {"group": "org#1", "epoch": 0}})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
     // Old sealed messages keep their group name, so Ann can still open them.
     let hist: Vec<ChatMessage> = api
         .json("GET", "/chat/rooms/org/messages", Some(&a.token), None)
