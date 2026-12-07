@@ -1936,9 +1936,23 @@ name = "fleetcomms-proto"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "ed25519-dalek",
  "serde",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "fleetcomms-release"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "clap",
+ "ed25519-dalek",
+ "fleetcomms-proto",
+ "rand 0.8.8",
+ "serde_json",
 ]
 
 [[package]]

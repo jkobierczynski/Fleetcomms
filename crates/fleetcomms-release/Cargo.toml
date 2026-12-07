@@ -1,0 +1,15 @@
+[package]
+name = "fleetcomms-release"
+description = "Makes and signs Fleetcomms update manifests (used by the release workflow)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fleetcomms-proto.workspace = true
+anyhow.workspace = true
+base64.workspace = true
+clap.workspace = true
+ed25519-dalek.workspace = true
+rand.workspace = true
+serde_json.workspace = true

@@ -70,6 +70,10 @@ struct Shared {
     signed_out: bool,
     /// The audio device list, once read.
     devices: Option<voice::AudioDevices>,
+    /// A newer signed release, and whether it is installed already.
+    update: Option<fleetcomms_proto::update::Manifest>,
+    updating: bool,
+    updated: bool,
 }
 
 type SharedRef = Arc<Mutex<Shared>>;
@@ -141,6 +145,7 @@ struct App {
     /// What the last push-to-talk capture did.
     capture_note: Option<String>,
     devices: Option<voice::AudioDevices>,
+    update_checked: bool,
 }
 
 impl App {
@@ -180,6 +185,7 @@ impl App {
             confirm_sign_out: false,
             capture_note: None,
             devices: None,
+            update_checked: false,
         };
         // Use the saved session if there is one.
         let shared = app.shared.clone();
@@ -551,6 +557,7 @@ impl App {
                     self.set_away(away);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    self.update_button(ui);
                     if ui.button("Settings").clicked() {
                         self.settings_open = !self.settings_open;
                         if self.settings_open {
@@ -580,6 +587,74 @@ impl App {
                 }
                 None => {}
             }
+        });
+    }
+
+    /// "Update to x.y.z" when a newer signed release is out; "Restart" once it
+    /// is installed.
+    fn update_button(&mut self, ui: &mut egui::Ui) {
+        let (offer, updating, updated) = {
+            let s = self.shared.lock().expect("app state");
+            (s.update.clone(), s.updating, s.updated)
+        };
+        if updated {
+            if ui
+                .button(egui::RichText::new("Restart to finish the update").color(GREEN))
+                .clicked()
+            {
+                match crate::update::restart() {
+                    Ok(()) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
+                    Err(e) => {
+                        self.shared.lock().expect("app state").error =
+                            Some(format!("restart: {e:#}"))
+                    }
+                }
+            }
+        } else if updating {
+            ui.spinner();
+            ui.label("Updating...");
+        } else if let Some(m) = offer
+            && ui
+                .button(egui::RichText::new(format!("Update to {}", m.version)).color(GREEN))
+                .on_hover_text(format!(
+                    "You have {}. The download is checked against Fleetcomms' release \
+                     signature before it replaces anything.",
+                    crate::update::CURRENT
+                ))
+                .clicked()
+        {
+            let shared = self.shared.clone();
+            let ctx = self.ctx.clone();
+            shared.lock().expect("app state").updating = true;
+            self.runtime.spawn(async move {
+                let r = crate::update::install(&m).await;
+                {
+                    let mut s = shared.lock().expect("app state");
+                    s.updating = false;
+                    match r {
+                        Ok(()) => s.updated = true,
+                        Err(e) => s.error = Some(format!("Update: {e:#}")),
+                    }
+                }
+                ctx.request_repaint();
+            });
+        }
+    }
+
+    /// Look for a newer release once per start, quietly.
+    fn check_update(&mut self) {
+        if self.update_checked || crate::update::PUBLIC_KEY.is_none() {
+            return;
+        }
+        self.update_checked = true;
+        let shared = self.shared.clone();
+        let ctx = self.ctx.clone();
+        self.runtime.spawn(async move {
+            match crate::update::check().await {
+                Ok(m) => shared.lock().expect("app state").update = m,
+                Err(e) => tracing::debug!(error = %e, "update check"),
+            }
+            ctx.request_repaint();
         });
     }
 
@@ -1421,6 +1496,7 @@ impl eframe::App for App {
             }
             Screen::Main => {}
         }
+        self.check_update();
         if self
             .channels_at
             .is_none_or(|t| t.elapsed() >= CHANNELS_EVERY)

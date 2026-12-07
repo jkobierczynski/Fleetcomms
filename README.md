@@ -6,6 +6,12 @@ Fleet voice for Star Citizen orgs, separate from Discord, with Discord roles dec
 - **Access** comes from the org's Discord server: players log in with Discord, and their Discord roles map to Org admin, Fleet command, Group lead, Member or Guest. Leaving the Discord server removes access straight away.
 - **The client** is a single Rust program that sits beside the game (never inside it), so Easy Anti-Cheat has nothing to object to. It is one window for players and the people who run ops (voice, chat, groups, settings), with push-to-talk per net (HOTAS buttons included) and an in-game overlay. Everything also works from the command line. See [docs/PLAN.md](docs/PLAN.md).
 
+## Publish a release
+
+Once: make the release key with `cargo run -p fleetcomms-release -- keygen`, put the private half in the repository secret `FLEETCOMMS_UPDATE_SIGNING_KEY` and the public half in the repository variable `FLEETCOMMS_UPDATE_KEY` (Settings → Secrets and variables → Actions). Keep the private half nowhere else.
+
+Then for each release: raise `version` in the top `Cargo.toml`, merge, and push a matching tag (`git tag v0.2.0 && git push origin v0.2.0`). The Release workflow builds `fleetcomms.exe`, signs `latest.json` for the updater and publishes the GitHub release. With the secrets `WINDOWS_CERT_PFX_BASE64` and `WINDOWS_CERT_PASSWORD` set it also signs the program with Authenticode, which quiets Windows SmartScreen.
+
 ## Run the server
 
 On a VPS with Docker and two DNS names (one for the org server, one for LiveKit):
@@ -40,6 +46,8 @@ Download `fleetcomms.exe` from the latest CI run (Actions → CI → artifacts),
 "I'm away" at the top tells everyone you stepped away. People who run a channel see the admin tools in the same window: drag people between groups, the `...` menus, new groups, templates, chat rules, and `x` next to any message to delete it. Org admins make new channels and invite codes on the left.
 
 ![The app](docs/app.png)
+
+**Updates.** The app offers "Update to x.y.z" at the top when a newer release is out (or run `fleetcomms update`). Every update is checked against the release key built into the program, then by size and SHA-256, before it replaces anything; restart to use it. Your device key and sign-in are sealed with Windows DPAPI, so the files are useless on another PC or Windows account.
 
 ## Use the command line
 

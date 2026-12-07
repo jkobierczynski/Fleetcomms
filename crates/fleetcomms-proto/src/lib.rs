@@ -4,6 +4,7 @@
 //! so both sides agree on JSON shapes and on what each app role may do.
 
 pub mod chat;
+pub mod update;
 pub use chat::*;
 
 use base64::Engine;
