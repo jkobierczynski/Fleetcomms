@@ -549,7 +549,10 @@ mod tests {
         let mut moved = message("c_x", body, sealed.clone());
         assert!(!e.open_message(&mut moved));
         let (pic, sealed) = e.seal_picture("org", b"\x89PNG....").unwrap();
-        assert_eq!(e.open_picture("org", &sealed, &pic).unwrap(), b"\x89PNG....");
+        assert_eq!(
+            e.open_picture("org", &sealed, &pic).unwrap(),
+            b"\x89PNG...."
+        );
         assert_eq!(picture_type(b"\x89PNG...."), Some("image/png"));
     }
 }
