@@ -34,7 +34,7 @@ Download `fleetcomms.exe` from the latest CI run (Actions → CI → artifacts),
 1. **Sign in.** Type your org's server address and press "Sign in with Discord" (your browser opens), or use an invite code from your org with the name others will see.
 2. **Pick a channel** on the left. Each column is a group with the people in it.
 3. **Press Join** on your group. "Hold to talk" talks while you hold the mouse button; the people talking light up green. "Move here" changes group, "listen in" hears another group too, "Leave voice" leaves.
-4. **Settings** (top right): your push-to-talk buttons (press "Set..." and then the key, mouse or joystick button), voice activation with a microphone test, the in-game overlay's corner and opacity, and chat read aloud.
+4. **Settings** (top right): your microphone and headphones (a change switches at once, also in voice), your push-to-talk buttons (press "Set..." and then the key, mouse or joystick button), voice activation with a microphone test, the in-game overlay's corner and opacity, and chat read aloud.
 5. **Chat** is on the right: pick a chat, write, post a picture.
 
 "I'm away" at the top tells everyone you stepped away. People who run a channel see the admin tools in the same window: drag people between groups, the `...` menus, new groups, templates, chat rules, and `x` next to any message to delete it. Org admins make new channels and invite codes on the left.
@@ -44,6 +44,8 @@ Download `fleetcomms.exe` from the latest CI run (Actions → CI → artifacts),
 ## Use the command line
 
 Every command still works, for scripts and for the terminal. `fleetcomms --help` lists them.
+
+`fleetcomms devices` lists microphones and headphones; `fleetcomms devices --mic "Arctis" --headphones "Arctis"` picks them by part of their name, and `default` goes back to the Windows default.
 
 ```sh
 fleetcomms login --server https://comms.example.org     # Discord sign-in in the browser

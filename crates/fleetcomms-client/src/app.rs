@@ -68,6 +68,8 @@ struct Shared {
     level: Option<f32>,
     away: Option<bool>,
     signed_out: bool,
+    /// The audio device list, once read.
+    devices: Option<voice::AudioDevices>,
 }
 
 type SharedRef = Arc<Mutex<Shared>>;
@@ -138,6 +140,7 @@ struct App {
     confirm_sign_out: bool,
     /// What the last push-to-talk capture did.
     capture_note: Option<String>,
+    devices: Option<voice::AudioDevices>,
 }
 
 impl App {
@@ -176,6 +179,7 @@ impl App {
             meter: None,
             confirm_sign_out: false,
             capture_note: None,
+            devices: None,
         };
         // Use the saved session if there is one.
         let shared = app.shared.clone();
@@ -551,6 +555,7 @@ impl App {
                         self.settings_open = !self.settings_open;
                         if self.settings_open {
                             self.settings = Config::load().ok();
+                            self.load_devices();
                         }
                     }
                     if self.confirm_sign_out {
@@ -977,6 +982,37 @@ fn net_name(n: Net) -> &'static str {
     }
 }
 
+/// A device picker: "Windows default" or one of the listed devices. A saved
+/// device that is unplugged stays chosen and says so.
+fn device_combo(
+    ui: &mut egui::Ui,
+    id: &str,
+    list: &[config::AudioDevice],
+    chosen: &mut Option<config::AudioDevice>,
+) -> bool {
+    let shown = match chosen {
+        None => "Windows default".to_string(),
+        Some(d) if voice::find_device(list, d).is_some() => d.name.clone(),
+        Some(d) => format!("{} (not plugged in)", d.name),
+    };
+    let mut pick = chosen.clone();
+    egui::ComboBox::from_id_salt(id)
+        .width(300.0)
+        .selected_text(shown)
+        .show_ui(ui, |ui| {
+            ui.selectable_value(&mut pick, None, "Windows default");
+            for d in list {
+                ui.selectable_value(&mut pick, Some(d.clone()), &d.name);
+            }
+        });
+    if pick != *chosen {
+        *chosen = pick;
+        true
+    } else {
+        false
+    }
+}
+
 const CORNERS: [&str; 4] = ["top-left", "top-right", "bottom-left", "bottom-right"];
 
 impl App {
@@ -994,6 +1030,9 @@ impl App {
         let mut clear: Option<Net> = None;
         let mut test = None;
         let mut preview = false;
+        let mut devices_changed = false;
+        let mut reload_devices = false;
+        let devices = self.devices.clone();
         let Some(cfg) = self.settings.as_mut() else {
             self.settings = Config::load().ok();
             return;
@@ -1007,6 +1046,41 @@ impl App {
             .collapsible(false)
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.heading("Microphone and headphones");
+                    match &devices {
+                        None => {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label("Looking for devices...");
+                            });
+                        }
+                        Some(list) => {
+                            egui::Grid::new("devices").num_columns(2).show(ui, |ui| {
+                                ui.label("Microphone");
+                                devices_changed |=
+                                    device_combo(ui, "mic", &list.microphones, &mut cfg.audio.microphone);
+                                ui.end_row();
+                                ui.label("Headphones");
+                                devices_changed |= device_combo(
+                                    ui,
+                                    "headphones",
+                                    &list.headphones,
+                                    &mut cfg.audio.headphones,
+                                );
+                                ui.end_row();
+                            });
+                            if ui
+                                .small_button("Look again")
+                                .on_hover_text("After plugging a headset in or out")
+                                .clicked()
+                            {
+                                reload_devices = true;
+                            }
+                        }
+                    }
+                    ui.weak("In voice, a change switches at once.");
+
+                    ui.add_space(10.0);
                     ui.heading("Push-to-talk");
                     ui.label(
                         "Any key, mouse button (middle, 4, 5) or joystick, throttle or pedal \
@@ -1168,6 +1242,10 @@ impl App {
                 });
             });
         self.settings_open = open;
+        if devices_changed {
+            changed = true;
+            // Tell a running session after the save below.
+        }
         if changed {
             let r = cfg.overlay.validated().and_then(|_| cfg.save());
             if let Err(e) = r {
@@ -1194,6 +1272,17 @@ impl App {
                 }
                 Err(e) => self.shared.lock().expect("app state").error = Some(format!("{e:#}")),
             }
+        }
+        if devices_changed && let Some(v) = &self.voice {
+            let _ = v.tx.send(Input::AudioDevices);
+        }
+        if devices_changed && self.meter.is_some() {
+            // The test follows the newly chosen microphone.
+            self.stop_meter();
+            self.start_meter();
+        }
+        if reload_devices {
+            self.load_devices();
         }
         match test {
             Some(true) => self.start_meter(),
@@ -1230,12 +1319,32 @@ impl App {
         });
     }
 
+    /// Read the audio device list in the background.
+    fn load_devices(&mut self) {
+        self.devices = None;
+        let shared = self.shared.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let got = voice::audio_devices().unwrap_or_else(|e| {
+                shared.lock().expect("app state").error = Some(format!("{e:#}"));
+                voice::AudioDevices::default()
+            });
+            shared.lock().expect("app state").devices = Some(got);
+            ctx.request_repaint();
+        });
+    }
+
     fn start_meter(&mut self) {
+        let mic = self
+            .settings
+            .as_ref()
+            .and_then(|c| c.audio.microphone.as_ref())
+            .map(|d| d.name.clone());
         let shared = self.shared.clone();
         let ctx = self.ctx.clone();
         shared.lock().expect("app state").level = Some(fleetcomms_input::FLOOR_DB);
         let mut last = Instant::now();
-        match fleetcomms_input::mic_levels(move |db| {
+        match fleetcomms_input::mic_levels(mic.as_deref(), move |db| {
             let mut s = shared.lock().expect("app state");
             // A peak that falls back slowly is easier to read.
             let shown = s.level.unwrap_or(fleetcomms_input::FLOOR_DB);
@@ -1281,6 +1390,9 @@ impl eframe::App for App {
             }
             if let Some(a) = s.away.take() {
                 self.away = a;
+            }
+            if let Some(d) = s.devices.take() {
+                self.devices = Some(d);
             }
             if let Some(lines) = s.captured.take() {
                 self.capture_note = Some(lines.join(" "));

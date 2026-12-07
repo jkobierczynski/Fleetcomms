@@ -42,6 +42,8 @@ pub enum Input {
     MoveTo(String),
     /// The window sets the groups to monitor.
     Monitor(Vec<String>),
+    /// The saved microphone or headphones changed: switch to them.
+    AudioDevices,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -100,16 +100,20 @@ impl Drop for MicMeter {
     }
 }
 
-/// Report the default microphone's level (dBFS) for every audio buffer,
-/// about every 10 ms, on the audio thread.
-pub fn mic_levels(on_level: impl FnMut(f32) + Send + 'static) -> Result<MicMeter> {
+/// Report a microphone's level (dBFS) for every audio buffer, about every
+/// 10 ms, on the audio thread. `device` is the microphone's name as Windows
+/// shows it; `None`, or a name that is not plugged in, uses the default one.
+pub fn mic_levels(
+    device: Option<&str>,
+    on_level: impl FnMut(f32) + Send + 'static,
+) -> Result<MicMeter> {
     #[cfg(windows)]
     {
-        windows_meter::start(Box::new(on_level))
+        windows_meter::start(device.map(str::to_string), Box::new(on_level))
     }
     #[cfg(not(windows))]
     {
-        let _ = on_level;
+        let _ = (device, on_level);
         anyhow::bail!("voice activation needs Windows")
     }
 }
@@ -123,7 +127,7 @@ mod windows_meter {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
 
-    pub fn start(on_level: Box<dyn FnMut(f32) + Send>) -> Result<MicMeter> {
+    pub fn start(device: Option<String>, on_level: Box<dyn FnMut(f32) + Send>) -> Result<MicMeter> {
         let stop = Arc::new(AtomicBool::new(false));
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
         let flag = stop.clone();
@@ -131,7 +135,7 @@ mod windows_meter {
         let thread = std::thread::Builder::new()
             .name("fleetcomms-mic-level".into())
             .spawn(move || {
-                let stream = match open(on_level) {
+                let stream = match open(device.as_deref(), on_level) {
                     Ok(s) => s,
                     Err(e) => {
                         let _ = ready_tx.send(Err(format!("{e:#}")));
@@ -157,9 +161,17 @@ mod windows_meter {
         }
     }
 
-    fn open(mut on_level: Box<dyn FnMut(f32) + Send>) -> Result<cpal::Stream> {
+    fn open(name: Option<&str>, mut on_level: Box<dyn FnMut(f32) + Send>) -> Result<cpal::Stream> {
         let host = cpal::default_host();
-        let device = host.default_input_device().context("no microphone found")?;
+        let chosen = name.and_then(|want| {
+            host.input_devices()
+                .ok()?
+                .find(|d| d.name().is_ok_and(|n| n == want))
+        });
+        let device = match chosen {
+            Some(d) => d,
+            None => host.default_input_device().context("no microphone found")?,
+        };
         let supported = device
             .default_input_config()
             .context("reading the microphone's format")?;
