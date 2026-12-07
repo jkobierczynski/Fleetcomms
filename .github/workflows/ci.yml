@@ -19,8 +19,8 @@ jobs:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
-      - run: cargo clippy -p fleetcomms-proto -p fleetcomms-input -p fleetcomms-overlay -p fleetcomms-server -p fleetcomms-release --all-targets -- -D warnings
-      - run: cargo test -p fleetcomms-proto -p fleetcomms-input -p fleetcomms-overlay -p fleetcomms-server -p fleetcomms-release
+      - run: cargo clippy -p fleetcomms-proto -p fleetcomms-input -p fleetcomms-overlay -p fleetcomms-server -p fleetcomms-release -p fleetcomms-mls --all-targets -- -D warnings
+      - run: cargo test -p fleetcomms-proto -p fleetcomms-input -p fleetcomms-overlay -p fleetcomms-server -p fleetcomms-release -p fleetcomms-mls
 
   client:
     name: Client (Windows)

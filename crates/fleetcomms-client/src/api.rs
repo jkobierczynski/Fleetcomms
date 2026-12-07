@@ -1,6 +1,7 @@
 //! Client for the org server API. Refreshes the session as needed and keeps
 //! the rotated refresh token on disk.
 
+use crate::e2ee::{E2ee, UNREADABLE};
 use crate::store::{self, Session};
 use anyhow::{Context, Result, bail};
 use fleetcomms_proto::*;
@@ -23,10 +24,29 @@ pub struct Api {
     auth: Arc<Mutex<Auth>>,
     /// One refresh at a time; the others wait and use its result.
     refreshing: Arc<tokio::sync::Mutex<()>>,
+    /// This device's end-to-end encryption, made on first use.
+    e2ee: Arc<std::sync::OnceLock<Arc<E2ee>>>,
 }
 
 /// The server refused the refresh token.
 struct Rejected;
+
+/// The server answered 409 Conflict (someone else changed the thing first).
+#[derive(Debug)]
+pub struct Conflict(pub String);
+
+impl std::fmt::Display for Conflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Conflict {}
+
+/// Was this error a 409 Conflict from the server?
+pub fn is_conflict(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<Conflict>().is_some()
+}
 
 impl Api {
     /// Credentials only travel over HTTPS. Plain HTTP is accepted for this
@@ -55,6 +75,7 @@ impl Api {
             server: server.trim_end_matches('/').to_string(),
             auth: Arc::default(),
             refreshing: Arc::default(),
+            e2ee: Arc::default(),
         })
     }
 
@@ -76,6 +97,72 @@ impl Api {
     pub fn user(&self) -> Option<UserInfo> {
         let a = self.auth.lock().expect("auth");
         a.session.as_ref().map(|s| s.user.clone())
+    }
+
+    /// This device's end-to-end encryption.
+    pub fn e2ee(&self) -> Result<Arc<E2ee>> {
+        if let Some(e) = self.e2ee.get() {
+            return Ok(e.clone());
+        }
+        let user = self.user().context("not signed in")?;
+        let fp = user
+            .key_fingerprint
+            .context("the server has no device key for you: sign in again")?;
+        let key = store::device_key()?;
+        let e = Arc::new(E2ee::new(&user.id, &fp, key.to_bytes()));
+        Ok(self.e2ee.get_or_init(|| e).clone())
+    }
+
+    /// Bring these rooms' encryption groups in step; returns the rooms that
+    /// have keys.
+    pub async fn e2ee_sync(&mut self, rooms: &[String]) -> Result<Vec<String>> {
+        let e = self.e2ee()?;
+        e.sync(self, rooms).await
+    }
+
+    /// Keys for a room, syncing it first if this device has none yet.
+    async fn room_keys(&mut self, room: &str) -> Result<Arc<E2ee>> {
+        let e = self.e2ee()?;
+        // Asking to be added takes someone online a moment: wait a little.
+        for wait in [0, 500, 1000, 1500, 2000] {
+            if e.keys(room).is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+            e.sync(self, &[room.to_string()]).await?;
+        }
+        if e.keys(room).is_none() {
+            bail!(
+                "this chat's encryption is not ready: waiting for someone in it to add this device"
+            );
+        }
+        Ok(e)
+    }
+
+    /// Open sealed messages in place; text whose key this device lacks says so.
+    pub async fn open_messages(&mut self, msgs: &mut [ChatMessage]) -> Result<()> {
+        if msgs.iter().all(|m| m.sealed.is_none()) {
+            return Ok(());
+        }
+        let e = self.e2ee()?;
+        let mut missing: Vec<String> = msgs
+            .iter()
+            .filter(|m| m.sealed.is_some() && !e.can_open(m))
+            .map(|m| m.room_id.clone())
+            .collect();
+        missing.sort();
+        missing.dedup();
+        if !missing.is_empty()
+            && let Err(err) = e.sync(self, &missing).await
+        {
+            tracing::warn!(error = %err, "encryption sync failed");
+        }
+        for m in msgs {
+            if !e.open_message(m) {
+                m.body = UNREADABLE.into();
+            }
+        }
+        Ok(())
     }
 
     fn token(&self) -> Result<String> {
@@ -171,6 +258,9 @@ impl Api {
             .await
             .map(|e| e.error)
             .unwrap_or_else(|_| status.to_string());
+        if status == reqwest::StatusCode::CONFLICT {
+            return Err(Conflict(msg).into());
+        }
         bail!("{msg}")
     }
 
@@ -236,9 +326,9 @@ impl Api {
             self.authed(|h| h.get(&url)).await?
         };
         let ws = if let Some(rest) = self.server.strip_prefix("https://") {
-            format!("wss://{rest}/events")
+            format!("wss://{rest}/events?mls=true")
         } else if let Some(rest) = self.server.strip_prefix("http://") {
-            format!("ws://{rest}/events")
+            format!("ws://{rest}/events?mls=true")
         } else {
             bail!("unexpected server URL {}", self.server)
         };
@@ -313,13 +403,37 @@ impl Api {
         let url = self.url(&format!(
             "/chat/rooms/{room}/messages?limit={limit}&pinned={pinned}"
         ));
-        self.authed(|h| h.get(&url)).await
+        let mut msgs: Vec<ChatMessage> = self.authed(|h| h.get(&url)).await?;
+        self.open_messages(&mut msgs).await?;
+        Ok(msgs)
     }
 
+    /// Post a message, sealed with the room's key. Comes back opened.
     pub async fn chat_post(&mut self, room: &str, body: &str) -> Result<ChatMessage> {
         let url = self.url(&format!("/chat/rooms/{room}/messages"));
-        let req = PostMessageRequest { body: body.into() };
-        self.authed(|h| h.post(&url).json(&req)).await
+        for attempt in 0..2 {
+            let e = self.room_keys(room).await?;
+            let (sealed_body, sealed) = e.seal_text(room, body).context("no key")?;
+            let req = PostMessageRequest {
+                body: sealed_body,
+                sealed: Some(sealed),
+            };
+            match self
+                .authed::<ChatMessage>(|h| h.post(&url).json(&req))
+                .await
+            {
+                Ok(mut m) => {
+                    m.body = body.to_string();
+                    return Ok(m);
+                }
+                // The key changed meanwhile: catch up and seal again.
+                Err(err) if is_conflict(&err) && attempt == 0 => {
+                    e.sync(self, &[room.to_string()]).await?;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        unreachable!()
     }
 
     pub async fn chat_delete(&mut self, message: i64) -> Result<()> {
@@ -377,27 +491,53 @@ impl Api {
         self.authed(|h| h.post(&url).json(&req)).await
     }
 
-    /// Post a picture (PNG, JPEG, GIF or WebP) with an optional caption.
+    /// Post a picture (PNG, JPEG, GIF or WebP) with an optional caption,
+    /// both sealed with the room's key.
     pub async fn chat_post_picture(
         &mut self,
         room: &str,
         bytes: Vec<u8>,
         caption: &str,
     ) -> Result<ChatMessage> {
-        let mut url = url::Url::parse(&self.url(&format!("/chat/rooms/{room}/pictures")))?;
-        if !caption.is_empty() {
-            url.query_pairs_mut().append_pair("caption", caption);
+        let mime =
+            crate::e2ee::picture_type(&bytes).context("only PNG, JPEG, GIF and WebP pictures")?;
+        for attempt in 0..2 {
+            let e = self.room_keys(room).await?;
+            let (sealed_bytes, sealed) = e.seal_picture(room, &bytes).context("no key")?;
+            let mut url = url::Url::parse(&self.url(&format!("/chat/rooms/{room}/pictures")))?;
+            {
+                let mut q = url.query_pairs_mut();
+                if !caption.is_empty() {
+                    let (c, _) = e.seal_text(room, caption).context("no key")?;
+                    q.append_pair("caption", &c);
+                }
+                q.append_pair("group", &sealed.group)
+                    .append_pair("epoch", &sealed.epoch.to_string())
+                    .append_pair("mime", mime);
+            }
+            let url = url.to_string();
+            let sent = self
+                .authed::<ChatMessage>(|h| {
+                    h.post(&url)
+                        .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+                        .body(sealed_bytes.clone())
+                })
+                .await;
+            match sent {
+                Ok(mut m) => {
+                    m.body = caption.to_string();
+                    return Ok(m);
+                }
+                Err(err) if is_conflict(&err) && attempt == 0 => {
+                    e.sync(self, &[room.to_string()]).await?;
+                }
+                Err(err) => return Err(err),
+            }
         }
-        let url = url.to_string();
-        self.authed(|h| {
-            h.post(&url)
-                .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
-                .body(bytes.clone())
-        })
-        .await
+        unreachable!()
     }
 
-    /// A picture's bytes.
+    /// A picture's bytes, opened if it was sealed.
     pub async fn chat_picture(&mut self, message: i64) -> Result<Vec<u8>> {
         let url = self.url(&format!("/chat/pictures/{message}"));
         for attempt in 0..2 {
@@ -407,12 +547,112 @@ impl Api {
                 self.refresh_after(&token).await?;
                 continue;
             }
-            if resp.status().is_success() {
-                return Ok(resp.bytes().await?.to_vec());
+            if !resp.status().is_success() {
+                return Self::parse(resp).await;
             }
-            return Self::parse(resp).await;
+            let header = |name: &str| {
+                resp.headers()
+                    .get(name)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string)
+            };
+            let sealed = match (
+                header("x-fleetcomms-room"),
+                header("x-fleetcomms-group"),
+                header("x-fleetcomms-epoch").and_then(|e| e.parse().ok()),
+            ) {
+                (Some(room), Some(group), Some(epoch)) => {
+                    Some((room, mls::Sealed { group, epoch }))
+                }
+                _ => None,
+            };
+            let bytes = resp.bytes().await?.to_vec();
+            let Some((room, sealed)) = sealed else {
+                return Ok(bytes);
+            };
+            let e = self.e2ee()?;
+            return match e.open_picture(&room, &sealed, &bytes) {
+                Ok(b) => Ok(b),
+                Err(_) => {
+                    // Perhaps a key this device has not caught up on yet.
+                    e.sync(self, std::slice::from_ref(&room)).await?;
+                    e.open_picture(&room, &sealed, &bytes)
+                }
+            };
         }
         unreachable!()
+    }
+
+    // --- end-to-end encryption (see `crate::e2ee`) ---------------------------------
+
+    pub async fn mls_key_packages(&mut self) -> Result<mls::KeyPackageCount> {
+        let url = self.url("/mls/key-packages");
+        self.authed(|h| h.get(&url)).await
+    }
+
+    pub async fn mls_upload(&mut self, key_packages: Vec<String>) -> Result<mls::KeyPackageCount> {
+        let url = self.url("/mls/key-packages");
+        let req = mls::KeyPackageUpload { key_packages };
+        self.authed(|h| h.post(&url).json(&req)).await
+    }
+
+    pub async fn mls_status(&mut self, rooms: &[String]) -> Result<Vec<mls::MlsRoomState>> {
+        let url = self.url("/mls/status");
+        let req = mls::MlsStatusRequest {
+            rooms: rooms.to_vec(),
+        };
+        self.authed(|h| h.post(&url).json(&req)).await
+    }
+
+    pub async fn mls_create(&mut self, room: &str, group: &str) -> Result<mls::MlsRoomState> {
+        let url = self.url(&format!("/mls/rooms/{}/create", enc(room)));
+        let req = mls::MlsCreateRequest {
+            group: group.into(),
+        };
+        self.authed(|h| h.post(&url).json(&req)).await
+    }
+
+    pub async fn mls_request(&mut self, room: &str, rejoin: bool) -> Result<mls::MlsRoomState> {
+        let url = self.url(&format!("/mls/rooms/{}/request?rejoin={rejoin}", enc(room)));
+        self.authed(|h| h.post(&url)).await
+    }
+
+    pub async fn mls_pending(&mut self, room: &str) -> Result<mls::MlsPending> {
+        let url = self.url(&format!("/mls/rooms/{}/pending", enc(room)));
+        self.authed(|h| h.get(&url)).await
+    }
+
+    pub async fn mls_commit(
+        &mut self,
+        room: &str,
+        req: &mls::MlsCommitRequest,
+    ) -> Result<mls::MlsRoomState> {
+        let url = self.url(&format!("/mls/rooms/{}/commit", enc(room)));
+        self.authed(|h| h.post(&url).json(req)).await
+    }
+
+    pub async fn mls_commits(
+        &mut self,
+        room: &str,
+        group: &str,
+        since: u64,
+    ) -> Result<Vec<mls::MlsCommitEntry>> {
+        let url = self.url(&format!(
+            "/mls/rooms/{}/commits?group={}&since={since}",
+            enc(room),
+            enc(group)
+        ));
+        self.authed(|h| h.get(&url)).await
+    }
+
+    pub async fn mls_welcomes(&mut self) -> Result<Vec<mls::MlsWelcome>> {
+        let url = self.url("/mls/welcomes");
+        self.authed(|h| h.get(&url)).await
+    }
+
+    pub async fn mls_drop_welcome(&mut self, id: i64) -> Result<()> {
+        let url = self.url(&format!("/mls/welcomes/{id}"));
+        self.authed_empty(|h| h.delete(&url)).await
     }
 
     /// Delete a chat's messages, or only its pictures; returns how many.
@@ -519,4 +759,9 @@ impl Api {
         }
         unreachable!("logout returns from inside the loop")
     }
+}
+
+/// A path segment or query value, percent-encoded.
+fn enc(s: &str) -> String {
+    url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
 }

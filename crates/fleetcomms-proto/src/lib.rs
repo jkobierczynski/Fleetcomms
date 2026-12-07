@@ -4,6 +4,7 @@
 //! so both sides agree on JSON shapes and on what each app role may do.
 
 pub mod chat;
+pub mod mls;
 pub mod update;
 pub use chat::*;
 
@@ -424,6 +425,9 @@ pub enum ServerEvent {
     ChatRoomsChanged,
     /// Someone set themselves away or back.
     Away { user_id: String, away: bool },
+    /// A room's encryption group changed, or someone waits to be added:
+    /// sync it (`/mls/...`).
+    Mls { room: String },
 }
 
 /// Who someone is in a channel, for working out their nets.

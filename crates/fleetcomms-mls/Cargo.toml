@@ -1,0 +1,21 @@
+[package]
+name = "fleetcomms-mls"
+description = "End-to-end encryption keys for Fleetcomms: MLS groups per voice group and chat"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aes-gcm = "0.10"
+anyhow.workspace = true
+base64.workspace = true
+openmls = "0.9.2"
+openmls_basic_credential = "0.6"
+openmls_memory_storage = "0.6"
+openmls_rust_crypto = "0.6"
+openmls_traits = "0.6"
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tls_codec = { version = "0.4", features = ["derive", "serde", "mls"] }
+ed25519-dalek.workspace = true

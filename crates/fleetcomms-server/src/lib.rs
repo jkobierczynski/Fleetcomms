@@ -10,6 +10,7 @@ pub mod config;
 pub mod db;
 pub mod discord;
 pub mod error;
+pub mod mls;
 pub mod plan;
 pub mod routes;
 pub mod voice;
@@ -28,7 +29,12 @@ pub enum Audience {
     User(String),
     /// Everyone who can read this chat room (checked per connection).
     Room(String),
+    /// These users, on connections that run end-to-end encryption.
+    Users(Vec<String>),
 }
+
+/// Connections per user that run end-to-end encryption (`/events?mls=true`).
+type Online = Arc<Mutex<HashMap<String, usize>>>;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -40,6 +46,7 @@ pub struct AppState {
     /// Pushed to connected clients over `GET /events`.
     pub events: tokio::sync::broadcast::Sender<(Audience, fleetcomms_proto::ServerEvent)>,
     locks: UserLocks,
+    online: Online,
 }
 
 impl AppState {
@@ -56,6 +63,7 @@ impl AppState {
             tokens,
             events: tokio::sync::broadcast::channel(256).0,
             locks: Default::default(),
+            online: Default::default(),
         })
     }
 
@@ -83,8 +91,48 @@ impl AppState {
         );
     }
 
+    /// Does this user have a connection that runs end-to-end encryption?
+    pub fn mls_online(&self, user_id: &str) -> bool {
+        self.online
+            .lock()
+            .expect("lock poisoned")
+            .get(user_id)
+            .is_some_and(|n| *n > 0)
+    }
+
+    /// Count a connection that runs end-to-end encryption while the guard lives.
+    pub fn mls_connected(&self, user_id: &str) -> OnlineGuard {
+        *self
+            .online
+            .lock()
+            .expect("lock poisoned")
+            .entry(user_id.to_string())
+            .or_default() += 1;
+        OnlineGuard {
+            online: self.online.clone(),
+            user_id: user_id.to_string(),
+        }
+    }
+
     pub fn user_lock(&self, discord_id: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut locks = self.locks.lock().expect("lock poisoned");
         locks.entry(discord_id.to_string()).or_default().clone()
+    }
+}
+
+pub struct OnlineGuard {
+    online: Online,
+    user_id: String,
+}
+
+impl Drop for OnlineGuard {
+    fn drop(&mut self) {
+        let mut online = self.online.lock().expect("lock poisoned");
+        if let Some(n) = online.get_mut(&self.user_id) {
+            *n -= 1;
+            if *n == 0 {
+                online.remove(&self.user_id);
+            }
+        }
     }
 }

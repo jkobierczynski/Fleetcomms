@@ -92,7 +92,7 @@ async fn main() -> Result<()> {
 }
 
 async fn serve(state: AppState) -> Result<()> {
-    // Chat retention: drop messages past each room's limit, hourly.
+    // Chat retention (messages past each room's limit) and groups of rooms that are gone, hourly.
     {
         let db = state.db.clone();
         tokio::spawn(async move {
@@ -103,6 +103,9 @@ async fn serve(state: AppState) -> Result<()> {
                     Ok(0) => {}
                     Ok(n) => tracing::info!(deleted = n, "chat retention"),
                     Err(e) => tracing::warn!(error = %e, "chat retention failed"),
+                }
+                if let Err(e) = fleetcomms_server::mls::prune(&db).await {
+                    tracing::warn!(error = %e, "dropping old encryption groups failed");
                 }
             }
         });

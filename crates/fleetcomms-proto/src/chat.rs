@@ -195,6 +195,10 @@ pub struct ChatMessage {
     /// Set when the message is a picture; `body` is then its caption (may be empty).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub picture: Option<ChatPicture>,
+    /// Set when `body` (and the picture) are sealed with this group key;
+    /// `body` is then base64.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed: Option<crate::mls::Sealed>,
 }
 
 /// The longest message, in characters.
@@ -203,7 +207,14 @@ pub const MAX_CHAT_MESSAGE: usize = 2000;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PostMessageRequest {
     pub body: String,
+    /// The key `body` is sealed with (base64 then).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed: Option<crate::mls::Sealed>,
 }
+
+/// The longest sealed message body (base64 of up to 4 bytes a character,
+/// plus nonce and tag).
+pub const MAX_SEALED_MESSAGE: usize = (MAX_CHAT_MESSAGE * 4 + 28).div_ceil(3) * 4;
 
 /// `PATCH /chat/rooms/{id}`: change only the fields that are set.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
