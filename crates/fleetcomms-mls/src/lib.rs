@@ -212,6 +212,11 @@ impl Device {
         Ok(())
     }
 
+    /// The groups this device is in.
+    pub fn groups(&self) -> impl Iterator<Item = &str> {
+        self.groups.keys().map(String::as_str)
+    }
+
     pub fn has(&self, group: &str) -> bool {
         self.groups.contains_key(group)
     }
@@ -522,13 +527,13 @@ mod tests {
             b.key("c_1", Purpose::Chat).unwrap()
         );
 
-        // Bob's state broke: Ann removes and re-adds his device.
+        // Bob's state broke: Ann takes his old leaf out and adds him again,
+        // in one commit.
         let mut a = a;
         b.forget("c_1").unwrap();
-        let rm = a.commit("c_1", &[], &["bob/1".to_string()]).unwrap();
-        a.confirm("c_1").unwrap();
-        drop(rm);
-        let w = a.commit("c_1", &[b.key_package().unwrap()], &[]).unwrap();
+        let w = a
+            .commit("c_1", &[b.key_package().unwrap()], &["bob/1".to_string()])
+            .unwrap();
         a.confirm("c_1").unwrap();
         b.join(w.welcome.as_ref().unwrap()).unwrap();
         assert_eq!(

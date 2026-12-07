@@ -736,7 +736,7 @@ async fn get_picture(
 ) -> ApiResult<axum::response::Response> {
     let me = caller(&s, &c).await?;
     let row = sqlx::query(
-        "SELECT m.room_id, m.at, m.mls_group, p.mime, p.bytes FROM chat_pictures p
+        "SELECT m.room_id, m.at, m.mls_group, m.mls_epoch, p.mime, p.bytes FROM chat_pictures p
          JOIN chat_messages m ON m.id = p.message_id WHERE p.message_id = ?",
     )
     .bind(id)
@@ -750,13 +750,29 @@ async fn get_picture(
     if seat.since.is_some_and(|since| at < since) {
         return Err(ApiError::NotFound("no such picture".into()));
     }
-    // A sealed picture is opaque bytes until the client opens it.
-    let mime: String = match row.get::<Option<String>, _>("mls_group") {
+    // A sealed picture is opaque bytes until the client opens it; the
+    // headers say which key opens it.
+    let group: Option<String> = row.get("mls_group");
+    let mime: String = match group {
         Some(_) => "application/octet-stream".into(),
         None => row.get("mime"),
     };
     let bytes: Vec<u8> = row.get("bytes");
+    let mut sealed = header::HeaderMap::new();
+    if let Some(g) = group {
+        let epoch: i64 = row.get("mls_epoch");
+        for (name, value) in [
+            ("x-fleetcomms-room", room_id.clone()),
+            ("x-fleetcomms-group", g),
+            ("x-fleetcomms-epoch", epoch.to_string()),
+        ] {
+            if let Ok(v) = header::HeaderValue::from_str(&value) {
+                sealed.insert(name, v);
+            }
+        }
+    }
     Ok((
+        sealed,
         [
             (header::CONTENT_TYPE, mime),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff".into()),

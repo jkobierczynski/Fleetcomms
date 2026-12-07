@@ -11,6 +11,8 @@ use fleetcomms_proto::{
     ChatKind, ChatMessage, ChatRoom, Net, NetGrant, ServerEvent, VoiceAccess, VoicePlan,
     VoicePlanRequest,
 };
+use livekit::e2ee::key_provider::{KeyProvider, KeyProviderOptions};
+use livekit::e2ee::{E2eeOptions, EncryptionType};
 use livekit::prelude::*;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -263,9 +265,29 @@ struct Joined {
     people: BTreeMap<String, String>,
     /// identities of the others currently speaking.
     speaking: HashSet<String>,
+    /// The room's frame keys (from its MLS group), and the epoch in use.
+    keys: KeyProvider,
+    epoch: u64,
+}
+
+/// LiveKit keeps 16 keys; an epoch uses slot `epoch % 16`.
+fn key_index(epoch: u64) -> i32 {
+    (epoch % 16) as i32
+}
+
+/// Send with the key in `index` from now on.
+fn use_key_index(room: &Room, index: i32) {
+    let me = room.local_participant().identity();
+    for ((who, _), cryptor) in room.e2ee_manager().frame_cryptors() {
+        if who == me {
+            cryptor.set_key_index(index);
+        }
+    }
 }
 
 struct Session {
+    /// For end-to-end encryption keys.
+    api: Api,
     url: String,
     channel_name: String,
     me: String,
@@ -273,6 +295,8 @@ struct Session {
     audio: PlatformAudio,
     /// By room name.
     rooms: BTreeMap<String, Joined>,
+    /// The rooms of the last plan (some may wait for keys).
+    wanted: HashSet<String>,
     serial: u64,
     room_tx: mpsc::UnboundedSender<(u64, RoomEvent)>,
     /// Nets whose push-to-talk is held.
@@ -414,6 +438,12 @@ impl Session {
         if !self.vad_allowed {
             self.vad = false;
         }
+        // Every voice room is end-to-end encrypted with its group's key.
+        let rooms: Vec<String> = plan.grants.iter().map(|g| g.room.clone()).collect();
+        self.wanted = rooms.iter().cloned().collect();
+        if let Err(e) = self.api.e2ee_sync(&rooms).await {
+            say!("Encryption keys: {e:#}");
+        }
         let wanted: BTreeMap<String, NetGrant> = plan
             .grants
             .into_iter()
@@ -457,7 +487,21 @@ impl Session {
     }
 
     async fn connect(&mut self, grant: NetGrant) -> Result<Joined> {
-        let (room, mut events) = Room::connect(&self.url, &grant.token, RoomOptions::default())
+        // No key, no voice: never fall back to unencrypted audio.
+        let k = self.api.e2ee()?.keys(&grant.room).context(
+            "waiting for its encryption key (someone in it adds this device when they are online)",
+        )?;
+        let index = key_index(k.epoch);
+        let keys = KeyProvider::with_shared_key(KeyProviderOptions::default(), k.voice.to_vec());
+        keys.set_shared_key(k.voice.to_vec(), index);
+        let options = RoomOptions {
+            encryption: Some(E2eeOptions {
+                encryption_type: EncryptionType::Gcm,
+                key_provider: keys.clone(),
+            }),
+            ..Default::default()
+        };
+        let (room, mut events) = Room::connect(&self.url, &grant.token, options)
             .await
             .context("connecting to the voice server")?;
         self.serial += 1;
@@ -486,6 +530,7 @@ impl Session {
                 )
                 .await
                 .context("publishing microphone")?;
+            use_key_index(&room, index);
             track.mute();
             Some(track)
         } else {
@@ -503,7 +548,40 @@ impl Session {
             mic,
             people,
             speaking: HashSet::new(),
+            keys,
+            epoch: k.epoch,
         })
+    }
+
+    /// A room's group key changed. Returns true when a room we could not
+    /// join (no key then) may be joined now.
+    fn rekey(&mut self, room: &str) -> bool {
+        let Ok(e) = self.api.e2ee() else { return false };
+        let Some(k) = e.keys(room) else { return false };
+        let Some(j) = self.rooms.get_mut(room) else {
+            return self.wanted.contains(room);
+        };
+        if j.epoch == k.epoch
+            && j.keys.get_shared_key(key_index(k.epoch)).as_deref() == Some(&k.voice[..])
+        {
+            return false;
+        }
+        let index = key_index(k.epoch);
+        j.keys.set_shared_key(k.voice.to_vec(), index);
+        j.epoch = k.epoch;
+        // Everyone gets the new key at about the same time; give them a
+        // moment before sending with it.
+        let room = j.room.e2ee_manager().clone();
+        let me = j.room.local_participant().identity();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            for ((who, _), cryptor) in room.frame_cryptors() {
+                if who == me {
+                    cryptor.set_key_index(index);
+                }
+            }
+        });
+        false
     }
 
     /// Voice activation transmits on your group: allowed here, hearing
@@ -926,12 +1004,14 @@ pub async fn join(api: &mut Api, opts: JoinOptions, host: Host) -> Result<()> {
 
     let (room_tx, mut room_events) = mpsc::unbounded_channel();
     let mut session = Session {
+        api: api.clone(),
         url: plan.url.clone(),
         channel_name: opts.channel_name.clone(),
         me: me.display_name.clone(),
         me_id: me.id.clone(),
         audio,
         rooms: BTreeMap::new(),
+        wanted: HashSet::new(),
         serial: 0,
         room_tx,
         held: HashSet::new(),
@@ -968,7 +1048,7 @@ pub async fn join(api: &mut Api, opts: JoinOptions, host: Host) -> Result<()> {
     let mut retry_events: Option<tokio::time::Instant> = None;
     let mut events_delay = Duration::from_secs(2);
     match api.events_endpoint().await {
-        Ok((url, token)) => match events::spawn(&url, &token, up_tx.clone()).await {
+        Ok((url, token)) => match events::spawn(api, &url, &token, up_tx.clone()).await {
             Ok(t) => events_task = Some(t),
             Err(e) => {
                 say!("Live updates unavailable for now ({e:#}); retrying in the background.");
@@ -1127,6 +1207,8 @@ pub async fn join(api: &mut Api, opts: JoinOptions, host: Host) -> Result<()> {
 
     let mut replan_soon = false;
     let mut fade = tokio::time::interval(Duration::from_secs(1));
+    // Rooms whose encryption keys changed (synced by the events task).
+    let mut rekeyed: tokio::sync::broadcast::Receiver<String> = api.e2ee()?.subscribe();
     loop {
         if replan_soon {
             replan_soon = false;
@@ -1390,6 +1472,23 @@ pub async fn join(api: &mut Api, opts: JoinOptions, host: Host) -> Result<()> {
                     retry_events = Some(tokio::time::Instant::now() + events_delay);
                 }
             },
+            changed = rekeyed.recv() => match changed {
+                Ok(room) => {
+                    if session.rekey(&room) {
+                        replan_soon = true;
+                    }
+                }
+                // Missed some: check every room.
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    let rooms: Vec<String> = session.wanted.iter().cloned().collect();
+                    for room in rooms {
+                        if session.rekey(&room) {
+                            replan_soon = true;
+                        }
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {}
+            },
             _ = fade.tick(), if !session.chat.is_empty() => {
                 let before = session.chat.len();
                 let fade = session.chat_fade;
@@ -1406,7 +1505,7 @@ pub async fn join(api: &mut Api, opts: JoinOptions, host: Host) -> Result<()> {
             } => {
                 retry_events = None;
                 let opened = match api.events_endpoint().await {
-                    Ok((url, token)) => events::spawn(&url, &token, up_tx.clone()).await,
+                    Ok((url, token)) => events::spawn(api, &url, &token, up_tx.clone()).await,
                     Err(e) => Err(e),
                 };
                 match opened {

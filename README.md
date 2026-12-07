@@ -160,12 +160,22 @@ fleetcomms chat overlay-seconds 20                           # how long chat lin
 
 The overlay and the terminal show pictures as "[picture, 19 KB]" with their caption.
 
-Messages and pictures are stored unencrypted on the org server for now; end-to-end encryption arrives with step 7.
+### End-to-end encryption
+
+Chat and voice are end-to-end encrypted. Every chat room and every voice room has an MLS group of the devices allowed in it; the org server only passes key packages, commits and welcomes along and never holds a key. Messages, captions and pictures are sealed with the group's chat key before they leave your PC (the server refuses plain text in an encrypted room), and voice frames are encrypted with the group's voice key.
+
+- Keys change whenever someone is added or taken out, so people who lose access cannot read or hear what comes after.
+- You read a chat's history from the moment your device joined its group; older messages show as "[encrypted: sent before this device joined the chat]".
+- Someone already in the group adds you, automatically, when their Fleetcomms is open. When nobody in it is online, your device starts a fresh group for the room; people who were in the old one are added to the new one when they come online.
+- A new PC (or a new device key) joins as a new device: it reads from then on.
+- Voice is never sent unencrypted: if a room's key is not there yet, the app says it is waiting for it and joins as soon as it arrives.
+
+Group state and old chat keys live next to the device key (`mls-*.state`, `mls-*.keys`), sealed with DPAPI on Windows.
 
 ## Develop
 
 ```sh
-cargo test          # shared types, input bindings and server, including an end-to-end login test against a fake Discord
+cargo test          # shared types, input bindings, encryption groups and server, including end-to-end login and encryption tests against a fake Discord
 cargo build -p fleetcomms-client   # needs clang 21+ on Linux for libwebrtc; Windows builds with MSVC
 ```
 

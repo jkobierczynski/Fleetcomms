@@ -2099,6 +2099,7 @@ dependencies = [
  "ed25519-dalek",
  "eframe",
  "fleetcomms-input",
+ "fleetcomms-mls",
  "fleetcomms-overlay",
  "fleetcomms-proto",
  "futures-util",

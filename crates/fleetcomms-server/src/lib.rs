@@ -33,7 +33,7 @@ pub enum Audience {
     Users(Vec<String>),
 }
 
-/// Connections per user that run end-to-end encryption (`/events?mls=1`).
+/// Connections per user that run end-to-end encryption (`/events?mls=true`).
 type Online = Arc<Mutex<HashMap<String, usize>>>;
 
 #[derive(Clone)]

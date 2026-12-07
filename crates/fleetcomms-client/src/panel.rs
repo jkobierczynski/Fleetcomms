@@ -356,7 +356,7 @@ async fn worker(
             } => {
                 retry_at = None;
                 let opened = match api.events_endpoint().await {
-                    Ok((url, token)) => events::spawn(&url, &token, up_tx.clone()).await,
+                    Ok((url, token)) => events::spawn(&api, &url, &token, up_tx.clone()).await,
                     Err(e) => Err(e),
                 };
                 match opened {

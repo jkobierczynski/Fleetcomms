@@ -631,7 +631,7 @@ async fn tail(api: &mut Api) -> Result<()> {
     let mut names = Names::load(api).await?;
     let (tx, mut rx) = mpsc::unbounded_channel();
     let (url, token) = api.events_endpoint().await?;
-    let mut task = events::spawn(&url, &token, tx.clone()).await?;
+    let mut task = events::spawn(api, &url, &token, tx.clone()).await?;
     println!("Following your chats. Ctrl+C stops.");
     loop {
         tokio::select! {
@@ -649,7 +649,7 @@ async fn tail(api: &mut Api) -> Result<()> {
                     println!("(connection lost, reconnecting...)");
                     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
                     let (url, token) = api.events_endpoint().await?;
-                    task = events::spawn(&url, &token, tx.clone()).await?;
+                    task = events::spawn(api, &url, &token, tx.clone()).await?;
                 }
             },
             _ = tokio::signal::ctrl_c() => break,

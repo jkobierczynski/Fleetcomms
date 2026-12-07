@@ -7,6 +7,7 @@ mod api;
 mod app;
 mod chat;
 mod config;
+mod e2ee;
 mod events;
 mod hotkey;
 mod login;

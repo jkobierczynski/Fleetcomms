@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 fleetcomms-proto.workspace = true
+fleetcomms-mls.workspace = true
 fleetcomms-input.workspace = true
 fleetcomms-overlay.workspace = true
 anyhow.workspace = true

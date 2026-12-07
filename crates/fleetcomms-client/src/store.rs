@@ -215,6 +215,46 @@ pub fn device_key() -> Result<SigningKey> {
     }
 }
 
+/// A secret file in the config dir (sealed on Windows), if it exists.
+pub fn load_secret(name: &str) -> Result<Option<Vec<u8>>> {
+    let path = dir()?.join(name);
+    read_private(&path).with_context(|| format!("reading {}", path.display()))
+}
+
+pub fn save_secret(name: &str, bytes: &[u8]) -> Result<()> {
+    write_private(&dir()?.join(name), bytes)
+}
+
+/// Holds a lock file in the config dir: one Fleetcomms process (or task)
+/// at a time changes the files it guards. Released when dropped.
+pub struct FileLock(#[allow(dead_code)] std::fs::File);
+
+impl FileLock {
+    /// Wait (up to `patience`) for the lock.
+    pub async fn take(name: &str, patience: std::time::Duration) -> Result<Self> {
+        let dir = dir()?;
+        std::fs::create_dir_all(&dir)?;
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join(name))?;
+        let until = std::time::Instant::now() + patience;
+        loop {
+            match f.try_lock() {
+                Ok(()) => return Ok(Self(f)),
+                Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < until => {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    anyhow::bail!("another Fleetcomms is busy with {name}")
+                }
+                Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Session {
     pub server: String,

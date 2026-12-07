@@ -89,7 +89,7 @@ Part 1 (server, command line, overlay lines):
 - [x] Messages over the existing `/events` WebSocket to everyone who can read the room; history with paging; people who join a group or ad-hoc chat later see its history from then on.
 - [x] Admin tools: pin, delete, slow mode, mute in a chat, retention (hourly clean-up), archive; ad-hoc members add people, creators and Org admins remove them. Audited.
 - [x] `fleetcomms chat` (rooms, read, send, dm, new, add, remove, leave, tail and the admin commands). While in voice, the channel's chats and direct messages print in the terminal and show under the overlay roster for 10 seconds.
-- [ ] Messages are stored in plain text until step 7 brings MLS.
+- [x] Messages are stored in plain text until step 7 brings MLS (done: see step 7 part 2).
 
 Part 2:
 
@@ -128,15 +128,19 @@ Part 1, protection and updates:
 
 Part 2, end-to-end encryption:
 
-- [ ] MLS (`openmls`) groups per voice group and chat; the org server only stores and relays key packages, commits and welcomes, so keys rotate when members leave and the server never holds them.
-- [ ] LiveKit end-to-end encryption of voice with a key exported from the group's MLS epoch.
-- [ ] Chat messages and pictures encrypted with the epoch's key and stored encrypted; members read history from their join onward.
+- [x] MLS (`openmls` 0.9, X25519/AES-128-GCM/Ed25519 suite, the device's own Ed25519 key as the MLS signature key) in the `fleetcomms-mls` crate: one group per chat room and one per voice room (`<room>#<generation>`), device identity `<user id>/<key fingerprint>`.
+- [x] The org server is the delivery service (`/mls/...`): it checks key packages against the device key, keeps one key package per room set aside, takes a commit only at the group's current epoch, stores welcomes, and tells members (`Mls` event) what to add and remove: whoever may read the chat or be in the voice room, with the device they signed in with last. A device starts a new generation when nobody else in the group is connected (or nobody answered its request for two minutes).
+- [x] The client syncs groups when its events socket opens and on every `Mls` event, under a lock file shared by all Fleetcomms processes on the PC; state and past chat keys are sealed files.
+- [x] LiveKit end-to-end encryption of voice with the epoch's voice key (key slot `epoch % 16`; senders switch a second after a change). No key, no voice.
+- [x] Chat messages, captions and pictures sealed with the epoch's chat key (AES-256-GCM, bound to room, group and epoch) and stored sealed; the server refuses plain text in an encrypted room. Members read history from their join onward.
+- [ ] Test on Windows: voice between two PCs, and someone leaving a group while others talk.
 
 ## Decisions taken while building
 
 - **Audio stack:** the design names `cpal` plus WebRTC's audio processing. The LiveKit Rust SDK (0.12) now ships `PlatformAudio`, which drives WASAPI through WebRTC's own audio device module with echo cancellation, noise suppression and gain control built in. Step 1 uses it; `cpal` comes back only if step 4 needs raw mic levels the SDK doesn't expose. MMCSS "Pro Audio" registration is still to check against the SDK's audio thread.
 - **Session tokens:** HS256 JWTs (10 minutes) whose session id is checked on every request, so revocation is immediate; refresh tokens are single use and stored hashed.
 - **Until step 5,** any non-guest may talk in any group; group assignment arrives with the admin panel.
+- **Encryption groups trust their members (step 7):** the server names who to add and remove, but the commit that does it is made by a member's device. A member could leave out a removal; it could also just pass the keys on, so this adds nothing a member cannot already do. Each generation starts fresh, so history from an older generation is readable only for devices that kept its keys.
 - **Voice passes after removal (decided by Jurgen, 2026-12-06):** no admission gate in front of LiveKit. A removed member could still use a voice pass issued before removal, but passes last 2 minutes and the LiveKit webhook kicks the account within seconds of joining.
 - **Linux client builds** need clang 21 because of the prebuilt libwebrtc; CI builds the client on Windows, its target.
 
