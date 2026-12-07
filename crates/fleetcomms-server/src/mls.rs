@@ -150,7 +150,29 @@ async fn members(db: &Db, group: &str) -> Result<Vec<(String, String)>> {
         .collect())
 }
 
-async fn is_member(db: &Db, group: &str, identity: &str) -> Result<bool> {
+struct Member {
+    identity: String,
+    user_id: String,
+    /// The member's leaf in the group's tree.
+    leaf: Option<u32>,
+}
+
+async fn members_with_leaves(db: &Db, group: &str) -> Result<Vec<Member>> {
+    let rows = sqlx::query("SELECT identity, user_id, leaf FROM mls_members WHERE group_id = ?")
+        .bind(group)
+        .fetch_all(db)
+        .await?;
+    Ok(rows
+        .iter()
+        .map(|r| Member {
+            identity: r.get("identity"),
+            user_id: r.get("user_id"),
+            leaf: r.get::<Option<i64>, _>("leaf").map(|l| l as u32),
+        })
+        .collect())
+}
+
+pub(crate) async fn is_member(db: &Db, group: &str, identity: &str) -> Result<bool> {
     Ok(
         sqlx::query("SELECT 1 FROM mls_members WHERE group_id = ? AND identity = ?")
             .bind(group)
@@ -299,13 +321,18 @@ fn others_online(s: &AppState, members: &[(String, String)], me: &str) -> bool {
 async fn state(s: &AppState, room: &str, me: &Me) -> Result<MlsRoomState> {
     let g = group_of(&s.db, room).await?;
     let Some(g) = g else {
+        let retired: Option<i64> =
+            sqlx::query_scalar("SELECT generation FROM mls_retired WHERE room = ?")
+                .bind(room)
+                .fetch_optional(&s.db)
+                .await?;
         return Ok(MlsRoomState {
             room: room.to_string(),
             group: None,
             epoch: 0,
             member: false,
             may_reset: true,
-            next_group: group_name(room, 0),
+            next_group: group_name(room, retired.map_or(0, |g| g as u64 + 1)),
         });
     };
     let all = members(&s.db, &g.group_id).await?;
@@ -396,7 +423,8 @@ async fn create(
     .execute(&mut *tx)
     .await
     .map_err(|_| ApiError::Conflict("someone else started the group: try again".into()))?;
-    sqlx::query("INSERT INTO mls_members (group_id, identity, user_id) VALUES (?, ?, ?)")
+    // The device that starts the group holds leaf 0.
+    sqlx::query("INSERT INTO mls_members (group_id, identity, user_id, leaf) VALUES (?, ?, ?, 0)")
         .bind(&req.group)
         .bind(&me.identity)
         .bind(&me.user.id)
@@ -594,19 +622,56 @@ async fn commit(
             ));
         }
     };
-    // The devices added: their key packages must have been handed out for
-    // this room, and they must still belong.
-    let mut added = Vec::new();
+    // What the commit really does: the server keeps its member list from
+    // that, and the request's lists must say the same.
+    let did = fleetcomms_mls::read_commit(&commit, &g.group_id, g.epoch)
+        .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
+    let before = members_with_leaves(&s.db, &g.group_id).await?;
+    let my_leaf = before
+        .iter()
+        .find(|m| m.identity == me.identity)
+        .and_then(|m| m.leaf);
+    if my_leaf != Some(did.sender) {
+        return Err(ApiError::BadRequest(
+            "the commit is not signed as this device".into(),
+        ));
+    }
+    // Removals: leaves of current members, each once, as the request says.
+    let mut removed: Vec<&Member> = Vec::new();
+    for leaf in &did.removes {
+        let m = before
+            .iter()
+            .find(|m| m.leaf == Some(*leaf))
+            .ok_or_else(|| ApiError::BadRequest(format!("leaf {leaf} is not in the group")))?;
+        if removed.iter().any(|r| r.identity == m.identity) {
+            return Err(ApiError::BadRequest("a device is removed twice".into()));
+        }
+        removed.push(m);
+    }
+    let said: HashSet<&str> = req.removes.iter().map(String::as_str).collect();
+    let done: HashSet<&str> = removed.iter().map(|m| m.identity.as_str()).collect();
+    if said.len() != req.removes.len() || said != done {
+        return Err(ApiError::BadRequest(
+            "the commit removes other devices than the request says".into(),
+        ));
+    }
+    if done.contains(me.identity.as_str()) {
+        return Err(ApiError::BadRequest("a device cannot remove itself".into()));
+    }
+    // Adds: key packages handed out for this room, of devices that still
+    // belong, exactly those the request names.
+    let mut named = Vec::new();
     for id in &req.adds {
         let row = sqlx::query(
-            "SELECT identity, user_id FROM mls_key_packages WHERE id = ? AND reserved_room = ?",
+            "SELECT identity, user_id, data FROM mls_key_packages WHERE id = ? AND reserved_room = ?",
         )
         .bind(id)
         .bind(&room)
         .fetch_optional(&s.db)
         .await?
         .ok_or_else(|| ApiError::Conflict("a key package is gone: ask what to add again".into()))?;
-        let (identity, user_id): (String, String) = (row.get("identity"), row.get("user_id"));
+        let (identity, user_id, data): (String, String, Vec<u8>) =
+            (row.get("identity"), row.get("user_id"), row.get("data"));
         let user = db::get_user(&s.db, &user_id).await?;
         let ok = match &user {
             Some(u) => {
@@ -620,20 +685,50 @@ async fn commit(
                 "that device may not be added: ask again".into(),
             ));
         }
-        added.push((*id, identity, user_id));
+        named.push((*id, identity, user_id, data));
     }
-    let before = members(&s.db, &g.group_id).await?;
-    let in_group: HashSet<&str> = before.iter().map(|(i, _)| i.as_str()).collect();
-    for r in &req.removes {
-        if !in_group.contains(r.as_str()) {
-            return Err(ApiError::BadRequest(format!("{r} is not in the group")));
-        }
+    if named.len() != did.adds.len() {
+        return Err(ApiError::BadRequest(
+            "the commit adds other devices than the request says".into(),
+        ));
     }
-    for (_, identity, _) in &added {
-        if in_group.contains(identity.as_str()) && !req.removes.contains(identity) {
+    // In the commit's order, each takes the leftmost free leaf (RFC 9420:
+    // removals first, then adds).
+    let mut taken: HashSet<u32> = before
+        .iter()
+        .filter(|m| !done.contains(m.identity.as_str()))
+        .filter_map(|m| m.leaf)
+        .collect();
+    let mut added = Vec::new();
+    for kp in &did.adds {
+        let i = named.iter().position(|n| n.3 == *kp).ok_or_else(|| {
+            ApiError::BadRequest("the commit adds other devices than the request says".into())
+        })?;
+        let (id, identity, user_id, _) = named.swap_remove(i);
+        if before.iter().any(|m| m.identity == identity) && !done.contains(identity.as_str()) {
             return Err(ApiError::BadRequest(format!(
                 "{identity} is already in the group"
             )));
+        }
+        let leaf = (0..).find(|l| !taken.contains(l)).expect("a free leaf");
+        taken.insert(leaf);
+        added.push((id, identity, user_id, leaf, kp));
+    }
+    // The welcome must be for exactly the devices added.
+    if let Some(w) = &welcome {
+        let mut for_whom = fleetcomms_mls::welcome_members(w)
+            .map_err(|e| ApiError::BadRequest(format!("the welcome: {e:#}")))?;
+        let mut want = added
+            .iter()
+            .map(|a| fleetcomms_mls::key_package_ref(a.4))
+            .collect::<anyhow::Result<Vec<_>>>()
+            .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
+        for_whom.sort();
+        want.sort();
+        if for_whom != want {
+            return Err(ApiError::BadRequest(
+                "the welcome is not for the devices added".into(),
+            ));
         }
     }
 
@@ -670,13 +765,16 @@ async fn commit(
             .execute(&mut *tx)
             .await?;
     }
-    for (id, identity, user_id) in &added {
-        sqlx::query("INSERT INTO mls_members (group_id, identity, user_id) VALUES (?, ?, ?)")
-            .bind(&g.group_id)
-            .bind(identity)
-            .bind(user_id)
-            .execute(&mut *tx)
-            .await?;
+    for (id, identity, user_id, leaf, _) in &added {
+        sqlx::query(
+            "INSERT INTO mls_members (group_id, identity, user_id, leaf) VALUES (?, ?, ?, ?)",
+        )
+        .bind(&g.group_id)
+        .bind(identity)
+        .bind(user_id)
+        .bind(*leaf as i64)
+        .execute(&mut *tx)
+        .await?;
         sqlx::query("DELETE FROM mls_key_packages WHERE id = ?")
             .bind(id)
             .execute(&mut *tx)
@@ -703,7 +801,7 @@ async fn commit(
         .await?;
     tx.commit().await?;
 
-    let mut users: Vec<String> = before.into_iter().map(|m| m.1).collect();
+    let mut users: Vec<String> = before.into_iter().map(|m| m.user_id).collect();
     users.extend(added.into_iter().map(|a| a.2));
     users.retain(|u| *u != me.user.id);
     tell(&s, &room, users);
