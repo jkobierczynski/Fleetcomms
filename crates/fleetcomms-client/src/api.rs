@@ -604,10 +604,16 @@ impl Api {
         self.authed(|h| h.post(&url).json(&req)).await
     }
 
-    pub async fn mls_create(&mut self, room: &str, group: &str) -> Result<mls::MlsRoomState> {
+    pub async fn mls_create(
+        &mut self,
+        room: &str,
+        group: &str,
+        group_info: &[u8],
+    ) -> Result<mls::MlsRoomState> {
         let url = self.url(&format!("/mls/rooms/{}/create", enc(room)));
         let req = mls::MlsCreateRequest {
             group: group.into(),
+            group_info: fleetcomms_proto::b64(group_info),
         };
         self.authed(|h| h.post(&url).json(&req)).await
     }

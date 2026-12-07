@@ -150,28 +150,6 @@ async fn members(db: &Db, group: &str) -> Result<Vec<(String, String)>> {
         .collect())
 }
 
-struct Member {
-    identity: String,
-    user_id: String,
-    /// The member's leaf in the group's tree.
-    leaf: Option<u32>,
-}
-
-async fn members_with_leaves(db: &Db, group: &str) -> Result<Vec<Member>> {
-    let rows = sqlx::query("SELECT identity, user_id, leaf FROM mls_members WHERE group_id = ?")
-        .bind(group)
-        .fetch_all(db)
-        .await?;
-    Ok(rows
-        .iter()
-        .map(|r| Member {
-            identity: r.get("identity"),
-            user_id: r.get("user_id"),
-            leaf: r.get::<Option<i64>, _>("leaf").map(|l| l as u32),
-        })
-        .collect())
-}
-
 pub(crate) async fn is_member(db: &Db, group: &str, identity: &str) -> Result<bool> {
     Ok(
         sqlx::query("SELECT 1 FROM mls_members WHERE group_id = ? AND identity = ?")
@@ -398,6 +376,22 @@ async fn create(
         ));
     }
     let (_, generation) = parse_group(&req.group).expect("named by the server");
+    // The group's public state, from the creator's signed GroupInfo: a
+    // group of one, this device with its registered key, at epoch 0.
+    let info = decode("the group info", &req.group_info)?;
+    let observer = fleetcomms_mls::Observer::start(&info)
+        .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
+    let founders = observer.members();
+    if observer.group() != req.group
+        || observer.epoch() != 0
+        || founders.len() != 1
+        || founders[0].identity != me.identity
+        || founders[0].signature_key != me.public_key
+    {
+        return Err(ApiError::BadRequest(
+            "the group info is not a new group of this device".into(),
+        ));
+    }
     let old = match &st.group {
         Some(g) => members(&s.db, g).await?,
         None => Vec::new(),
@@ -414,12 +408,14 @@ async fn create(
         return Err(ApiError::Conflict("the group changed: try again".into()));
     }
     sqlx::query(
-        "INSERT INTO mls_groups (room, group_id, generation, epoch, created_at) VALUES (?, ?, ?, 0, ?)",
+        "INSERT INTO mls_groups (room, group_id, generation, epoch, created_at, public_state)
+         VALUES (?, ?, ?, 0, ?, ?)",
     )
     .bind(&room)
     .bind(&req.group)
     .bind(generation as i64)
     .bind(now())
+    .bind(observer.save())
     .execute(&mut *tx)
     .await
     .map_err(|_| ApiError::Conflict("someone else started the group: try again".into()))?;
@@ -622,35 +618,32 @@ async fn commit(
             ));
         }
     };
-    // What the commit really does: the server keeps its member list from
-    // that, and the request's lists must say the same.
-    let did = fleetcomms_mls::read_commit(&commit, &g.group_id, g.epoch)
+    // Verify the commit against the group's public state, as a member
+    // would (signature, proposals, path, new tree). Nothing changes unless
+    // it passes, and the server's member list then comes from the new tree.
+    let public: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT public_state FROM mls_groups WHERE group_id = ?")
+            .bind(&g.group_id)
+            .fetch_one(&s.db)
+            .await?;
+    let mut observer = public
+        .and_then(|st| fleetcomms_mls::Observer::load(&st, &g.group_id).ok())
+        .filter(|o| o.epoch() == g.epoch)
+        .ok_or_else(|| {
+            ApiError::Conflict("this group cannot be checked: start a new one".into())
+        })?;
+    let did = observer
+        .apply(&commit)
         .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
-    let before = members_with_leaves(&s.db, &g.group_id).await?;
-    let my_leaf = before
-        .iter()
-        .find(|m| m.identity == me.identity)
-        .and_then(|m| m.leaf);
-    if my_leaf != Some(did.sender) {
+    if did.sender.identity != me.identity || did.sender.signature_key != me.public_key {
         return Err(ApiError::BadRequest(
-            "the commit is not signed as this device".into(),
+            "the commit is not signed by this device".into(),
         ));
     }
-    // Removals: leaves of current members, each once, as the request says.
-    let mut removed: Vec<&Member> = Vec::new();
-    for leaf in &did.removes {
-        let m = before
-            .iter()
-            .find(|m| m.leaf == Some(*leaf))
-            .ok_or_else(|| ApiError::BadRequest(format!("leaf {leaf} is not in the group")))?;
-        if removed.iter().any(|r| r.identity == m.identity) {
-            return Err(ApiError::BadRequest("a device is removed twice".into()));
-        }
-        removed.push(m);
-    }
+    // Removals: as the request says.
     let said: HashSet<&str> = req.removes.iter().map(String::as_str).collect();
-    let done: HashSet<&str> = removed.iter().map(|m| m.identity.as_str()).collect();
-    if said.len() != req.removes.len() || said != done {
+    let done: HashSet<&str> = did.removed.iter().map(|m| m.identity.as_str()).collect();
+    if said.len() != req.removes.len() || did.removed.len() != done.len() || said != done {
         return Err(ApiError::BadRequest(
             "the commit removes other devices than the request says".into(),
         ));
@@ -687,32 +680,27 @@ async fn commit(
         }
         named.push((*id, identity, user_id, data));
     }
-    if named.len() != did.adds.len() {
+    if named.len() != did.added.len() {
         return Err(ApiError::BadRequest(
             "the commit adds other devices than the request says".into(),
         ));
     }
-    // In the commit's order, each takes the leftmost free leaf (RFC 9420:
-    // removals first, then adds).
-    let mut taken: HashSet<u32> = before
-        .iter()
-        .filter(|m| !done.contains(m.identity.as_str()))
-        .filter_map(|m| m.leaf)
-        .collect();
+    let before = members(&s.db, &g.group_id).await?;
     let mut added = Vec::new();
-    for kp in &did.adds {
+    for (m, kp) in &did.added {
         let i = named.iter().position(|n| n.3 == *kp).ok_or_else(|| {
             ApiError::BadRequest("the commit adds other devices than the request says".into())
         })?;
         let (id, identity, user_id, _) = named.swap_remove(i);
-        if before.iter().any(|m| m.identity == identity) && !done.contains(identity.as_str()) {
+        if m.identity != identity {
+            return Err(ApiError::BadRequest("the tree names another device".into()));
+        }
+        if before.iter().any(|b| b.0 == identity) && !done.contains(identity.as_str()) {
             return Err(ApiError::BadRequest(format!(
                 "{identity} is already in the group"
             )));
         }
-        let leaf = (0..).find(|l| !taken.contains(l)).expect("a free leaf");
-        taken.insert(leaf);
-        added.push((id, identity, user_id, leaf, kp));
+        added.push((id, identity, user_id, m.leaf, kp));
     }
     // The welcome must be for exactly the devices added.
     if let Some(w) = &welcome {
@@ -733,9 +721,11 @@ async fn commit(
     }
 
     let mut tx = s.db.begin().await?;
-    let moved =
-        sqlx::query("UPDATE mls_groups SET epoch = epoch + 1 WHERE group_id = ? AND epoch = ?")
-            .bind(&g.group_id)
+    let moved = sqlx::query(
+        "UPDATE mls_groups SET epoch = epoch + 1, public_state = ? WHERE group_id = ? AND epoch = ?",
+    )
+    .bind(observer.save())
+    .bind(&g.group_id)
             .bind(g.epoch as i64)
             .execute(&mut *tx)
             .await?
@@ -753,7 +743,7 @@ async fn commit(
         .bind(t)
         .execute(&mut *tx)
         .await?;
-    for r in &req.removes {
+    for r in &done {
         sqlx::query("DELETE FROM mls_members WHERE group_id = ? AND identity = ?")
             .bind(&g.group_id)
             .bind(r)
@@ -801,7 +791,7 @@ async fn commit(
         .await?;
     tx.commit().await?;
 
-    let mut users: Vec<String> = before.into_iter().map(|m| m.user_id).collect();
+    let mut users: Vec<String> = before.into_iter().map(|m| m.1).collect();
     users.extend(added.into_iter().map(|a| a.2));
     users.retain(|u| *u != me.user.id);
     tell(&s, &room, users);

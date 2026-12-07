@@ -169,7 +169,7 @@ Chat and voice are end-to-end encrypted. Every chat room and every voice room ha
 - Someone already in the group adds you, automatically, when their Fleetcomms is open. When nobody in it is online, your device starts a fresh group for the room; people who were in the old one are added to the new one when they come online.
 - A new PC (or a new device key) joins as a new device: it reads from then on.
 - Voice is never sent unencrypted: if a room's key is not there yet, the app says it is waiting for it and joins as soon as it arrives.
-- The server checks every commit against what it really does (who is added and removed, and that it comes from the device sending it) and keeps its member list from that, so a member cannot make the server's list differ from the real group. Commits travel unencrypted for this; they hold no keys.
+- The server keeps each group's public state (its tree, no keys) and verifies every commit against it the way members do: the signature by the sending device, the proposals, the update path and the new tree. Only a commit that passes moves the group on, and the server's member list comes from the verified tree. Commits travel unencrypted for this; they hold no keys. One check needs the group's secret and only members can make it (the confirmation tag); a member's device that cannot follow a commit asks to be added again, and the room starts a new group if nobody answers within two minutes.
 - New messages must be sealed with the room's current key by a device that is in the group now; older keys only open older messages.
 
 Group state and old chat keys live next to the device key (`mls-*.state`, `mls-*.keys`), sealed with DPAPI on Windows.

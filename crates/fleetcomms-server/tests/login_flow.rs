@@ -1758,12 +1758,23 @@ async fn encryption_groups_follow_who_may_read() {
         (None, "org#0")
     );
     a.mls.create("org#0").unwrap();
+    let a_info = b64(&a.mls.group_info("org#0").unwrap());
+    // The group info must be this device's: Ben cannot start it with Ann's.
+    let (status, _, _) = api
+        .call(
+            "POST",
+            "/mls/rooms/org/create",
+            Some(&b.token),
+            Some(json!({"group": "org#0", "group_info": a_info})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
     let st: mls::MlsRoomState = api
         .json(
             "POST",
             "/mls/rooms/org/create",
             Some(&a.token),
-            Some(json!({"group": "org#0"})),
+            Some(json!({"group": "org#0", "group_info": a_info})),
         )
         .await;
     assert!(st.member && st.epoch == 0);
@@ -1773,7 +1784,7 @@ async fn encryption_groups_follow_who_may_read() {
             "POST",
             "/mls/rooms/org/create",
             Some(&b.token),
-            Some(json!({"group": "org#0"})),
+            Some(json!({"group": "org#0", "group_info": a_info})),
         )
         .await;
     assert_eq!(status, StatusCode::CONFLICT);
@@ -1919,6 +1930,40 @@ async fn encryption_groups_follow_who_may_read() {
         "an add the request leaves out"
     );
     a.mls.discard("org#0").unwrap();
+    // A commit whose signature was altered is refused. The message ends with
+    // the signature (64 bytes), confirmation tag and membership tag (32
+    // bytes each), each after a one-byte length.
+    let update = a.mls.commit("org#0", &[], &[]).unwrap();
+    let mut forged = update.commit.clone();
+    let n = forged.len();
+    forged[n - 66 - 10] ^= 1;
+    assert_eq!(
+        post_commit(
+            a.token.clone(),
+            json!({"group": "org#0", "epoch": 1, "commit": b64(&forged)})
+        )
+        .await,
+        StatusCode::BAD_REQUEST,
+        "an altered signature"
+    );
+    a.mls.discard("org#0").unwrap();
+    // A commit Ann really signed, but made from another state of the group
+    // (same name and epoch, different tree): the signature covers the group
+    // context, so it does not verify against the real group.
+    let mut fork = fleetcomms_mls::Device::open(a.mls.identity(), &[41u8; 32], None).unwrap();
+    fork.create("org#0").unwrap();
+    fork.commit("org#0", &[], &[]).unwrap();
+    fork.confirm("org#0").unwrap();
+    let forked = fork.commit("org#0", &[], &[]).unwrap();
+    assert_eq!(
+        post_commit(
+            a.token.clone(),
+            json!({"group": "org#0", "epoch": 1, "commit": b64(&forked.commit)})
+        )
+        .await,
+        StatusCode::BAD_REQUEST,
+        "a commit from a forked group state"
+    );
     let st = a.status(&api, "org").await.unwrap();
     assert_eq!((st.epoch, st.member), (1, true), "nothing changed");
 
@@ -1983,7 +2028,7 @@ async fn encryption_groups_follow_who_may_read() {
             "POST",
             &format!("/mls/rooms/{wing}/create"),
             Some(&a.token),
-            Some(json!({"group": group})),
+            Some(json!({"group": group, "group_info": b64(&a.mls.group_info(&group).unwrap())})),
         )
         .await;
     let _: mls::MlsRoomState = api
@@ -2043,7 +2088,7 @@ async fn encryption_groups_follow_who_may_read() {
             "POST",
             "/mls/rooms/org/create",
             Some(&b.token),
-            Some(json!({"group": "org#1"})),
+            Some(json!({"group": "org#1", "group_info": b64(&b.mls.group_info("org#1").unwrap())})),
         )
         .await;
     let st = a.status(&api, "org").await.unwrap();

@@ -362,7 +362,8 @@ impl Run<'_> {
         let group = st.next_group.clone();
         self.device.forget(&group)?;
         self.device.create(&group)?;
-        match api.mls_create(&st.room, &group).await {
+        let info = self.device.group_info(&group)?;
+        match api.mls_create(&st.room, &group, &info).await {
             Ok(new) => {
                 tracing::info!(room = st.room, group, "started an encryption group");
                 self.keep_key(&group)?;
