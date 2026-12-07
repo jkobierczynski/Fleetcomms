@@ -79,6 +79,11 @@ pub struct MlsRoomState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MlsCreateRequest {
     pub group: String,
+    /// The new group's GroupInfo with its ratchet tree, signed by the
+    /// creating device: the server follows the group's public state from it
+    /// and verifies every commit against that.
+    #[serde(default)]
+    pub group_info: String,
 }
 
 /// `GET /mls/rooms/{room}/pending`: what a member should commit.

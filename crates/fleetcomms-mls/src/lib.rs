@@ -240,6 +240,19 @@ impl Device {
             .unwrap_or_default()
     }
 
+    /// The group's GroupInfo with its ratchet tree, signed by this device,
+    /// for the server to start following the group.
+    pub fn group_info(&self, group: &str) -> Result<Vec<u8>> {
+        let g = self
+            .groups
+            .get(group)
+            .with_context(|| format!("not in group {group}"))?;
+        let info = g
+            .export_group_info(self.provider.crypto(), &self.signer, true)
+            .map_err(|e| anyhow!("group info: {e:?}"))?;
+        ser(&info)
+    }
+
     /// The group's members by leaf index.
     pub fn leaves(&self, group: &str) -> Vec<(u32, String)> {
         self.groups
@@ -442,81 +455,194 @@ pub fn check_key_package(bytes: &[u8], identity: &str, public_key: &[u8]) -> Res
     Ok(())
 }
 
-/// What a commit does, as the delivery service reads it. Commits travel as
-/// MLS public messages (handshake messages are not encrypted): the server is
-/// not in the group, but it must see who is added and removed so that its
-/// member list follows the real group. Members check the commit's signature
-/// and the rest when they apply it.
+/// A member of a group as the delivery service sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CommitInfo {
-    /// Leaf index of the member who made the commit.
-    pub sender: u32,
-    /// Key packages added, byte for byte, in the commit's order.
-    pub adds: Vec<Vec<u8>>,
-    /// Leaf indexes removed.
-    pub removes: Vec<u32>,
+pub struct Seen {
+    pub leaf: u32,
+    pub identity: String,
+    /// The member's Ed25519 public key.
+    pub signature_key: Vec<u8>,
 }
 
-/// Read a commit for `group` at `epoch`. Only commits from a member, with
-/// inline Add and Remove proposals (and the committer's own path), pass.
-pub fn read_commit(bytes: &[u8], group: &str, epoch: u64) -> Result<CommitInfo> {
-    use openmls::prelude::tls_codec::VLBytes;
-    // The whole message must be well formed.
-    match message_in(bytes)?.extract() {
-        MlsMessageBodyIn::PublicMessage(_) => {}
-        _ => bail!("a commit must be an unencrypted MLS handshake message"),
+/// What a verified commit did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Verified {
+    /// The member who signed it.
+    pub sender: Seen,
+    /// Members taken out.
+    pub removed: Vec<Seen>,
+    /// Members added (with the key package each was added with, byte for byte).
+    pub added: Vec<(Seen, Vec<u8>)>,
+}
+
+/// The delivery service's copy of a group's public state: the ratchet tree,
+/// group context and transcript hashes, without any secret (openmls'
+/// `PublicGroup`). With it the server verifies each commit as members do,
+/// except for what needs the epoch secret (RFC 9750, section 5.3): the
+/// signature over the commit and the group context, the proposals, the
+/// update path's leaf node and parent hashes, and the new tree. Only a
+/// commit that passes moves the server's state on.
+///
+/// Handshake messages are sent unencrypted (MLS public messages) for this;
+/// they hold no secrets.
+pub struct Observer {
+    storage: MemoryStorage,
+    group: PublicGroup,
+}
+
+fn seen(m: Member) -> Seen {
+    Seen {
+        leaf: m.index.u32(),
+        identity: String::from_utf8_lossy(m.credential.serialized_content()).into_owned(),
+        signature_key: m.signature_key,
     }
-    fn de<T: TlsDeserialize>(r: &mut &[u8]) -> Result<T> {
-        T::tls_deserialize(r).map_err(|e| anyhow!("decoding the commit: {e}"))
-    }
-    let r = &mut &bytes[..];
-    if de::<u16>(r)? != 1 {
-        bail!("unknown MLS version");
-    }
-    if de::<u16>(r)? != 1 {
-        bail!("a commit must be an unencrypted MLS handshake message");
-    }
-    if de::<VLBytes>(r)?.as_slice() != group.as_bytes() {
-        bail!("the commit is for another group");
-    }
-    if de::<u64>(r)? != epoch {
-        bail!("the commit is for another epoch");
-    }
-    // Sender: 1 = member, then its leaf index.
-    if de::<u8>(r)? != 1 {
-        bail!("the commit is not from a member");
-    }
-    let sender = de::<u32>(r)?;
-    let _authenticated_data = de::<VLBytes>(r)?;
-    // Content type 3 = commit.
-    if de::<u8>(r)? != 3 {
-        bail!("not a commit");
-    }
-    let proposals = de::<VLBytes>(r)?;
-    let p = &mut proposals.as_slice();
-    let mut info = CommitInfo {
-        sender,
-        adds: Vec::new(),
-        removes: Vec::new(),
-    };
-    while !p.is_empty() {
-        // 1 = the proposal itself (2 would be a reference to one sent before).
-        if de::<u8>(p)? != 1 {
-            bail!("the commit refers to proposals sent separately");
+}
+
+impl Observer {
+    /// Start following a group from a GroupInfo with the ratchet tree in it,
+    /// signed by a member (the creator, at epoch 0). The signature, the tree
+    /// and its hashes are checked.
+    pub fn start(group_info: &[u8]) -> Result<Self> {
+        let info = match message_in(group_info)?.extract() {
+            MlsMessageBodyIn::GroupInfo(g) => g,
+            _ => bail!("not a group info"),
+        };
+        if info.ciphersuite() != SUITE {
+            bail!("unexpected cipher suite");
         }
-        match de::<u16>(p)? {
-            // Add
-            1 => {
-                let start = *p;
-                de::<KeyPackageIn>(p)?;
-                info.adds.push(start[..start.len() - p.len()].to_vec());
+        let tree = info
+            .extensions()
+            .ratchet_tree()
+            .context("the group info has no ratchet tree")?
+            .ratchet_tree()
+            .clone();
+        let storage = MemoryStorage::default();
+        let (group, _) = PublicGroup::from_external(
+            &RustCrypto::default(),
+            &storage,
+            tree,
+            info,
+            ProposalStore::new(),
+        )
+        .map_err(|e| anyhow!("the group info does not check out: {e:?}"))?;
+        Ok(Self { storage, group })
+    }
+
+    /// Open what [`save`](Observer::save) wrote.
+    pub fn load(state: &[u8], group: &str) -> Result<Self> {
+        let storage = MemoryStorage::default();
+        {
+            let map: HashMap<String, String> =
+                serde_json::from_slice(state).context("reading a group's public state")?;
+            let mut values = storage.values.write().expect("storage");
+            for (k, v) in map {
+                values.insert(b64_decode(&k)?, b64_decode(&v)?);
             }
-            // Remove
-            3 => info.removes.push(de::<u32>(p)?),
-            other => bail!("the commit holds a proposal of type {other}"),
         }
+        let group = PublicGroup::load(&storage, &gid(group))
+            .map_err(|e| anyhow!("loading the group's public state: {e:?}"))?
+            .context("no public state for this group")?;
+        Ok(Self { storage, group })
     }
-    Ok(info)
+
+    pub fn save(&self) -> Vec<u8> {
+        let values = self.storage.values.read().expect("storage");
+        let map: HashMap<String, String> = values
+            .iter()
+            .map(|(k, v)| (b64_encode(k), b64_encode(v)))
+            .collect();
+        serde_json::to_vec(&map).expect("state")
+    }
+
+    pub fn group(&self) -> String {
+        String::from_utf8_lossy(self.group.group_id().as_slice()).into_owned()
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.group.group_context().epoch().as_u64()
+    }
+
+    pub fn members(&self) -> Vec<Seen> {
+        self.group.members().map(seen).collect()
+    }
+
+    fn at(&self, leaf: LeafNodeIndex) -> Result<Seen> {
+        self.group
+            .members()
+            .find(|m| m.index == leaf)
+            .map(seen)
+            .with_context(|| format!("no member at leaf {}", leaf.u32()))
+    }
+
+    /// Verify a commit against the current state and, only if it passes,
+    /// move to the next epoch. A commit that fails leaves the state as it was.
+    pub fn apply(&mut self, commit: &[u8]) -> Result<Verified> {
+        let msg = match message_in(commit)?.extract() {
+            MlsMessageBodyIn::PublicMessage(m) => ProtocolMessage::from(m),
+            _ => bail!("a commit must be an unencrypted MLS handshake message"),
+        };
+        let processed = self
+            .group
+            .process_message(&RustCrypto::default(), msg)
+            .map_err(|e| anyhow!("the commit does not verify: {e:?}"))?;
+        let sender = match processed.sender() {
+            Sender::Member(leaf) => self.at(*leaf)?,
+            _ => bail!("the commit is not from a member"),
+        };
+        let staged = match processed.into_content() {
+            ProcessedMessageContent::StagedCommitMessage(staged) => staged,
+            _ => bail!("not a commit"),
+        };
+        for p in staged.queued_proposals() {
+            match p.proposal() {
+                Proposal::Add(_) | Proposal::Remove(_) => {}
+                other => bail!("the commit holds a {:?} proposal", other.proposal_type()),
+            }
+        }
+        // The committer's new leaf must still be the same device and key.
+        if let Some(leaf) = staged.update_path_leaf_node()
+            && (leaf.credential().serialized_content() != sender.identity.as_bytes()
+                || leaf.signature_key().as_slice() != sender.signature_key.as_slice())
+        {
+            bail!("the commit changes the committer's identity");
+        }
+        let removed = staged
+            .remove_proposals()
+            .map(|r| self.at(r.remove_proposal().removed()))
+            .collect::<Result<Vec<_>>>()?;
+        let mut adds = Vec::new();
+        for a in staged.add_proposals() {
+            let kp = a.add_proposal().key_package();
+            let bytes = kp
+                .tls_serialize_detached()
+                .map_err(|e| anyhow!("encoding: {e}"))?;
+            let leaf = kp.leaf_node();
+            adds.push((
+                leaf.credential().serialized_content().to_vec(),
+                leaf.signature_key().as_slice().to_vec(),
+                bytes,
+            ));
+        }
+        self.group
+            .merge_commit(&self.storage, *staged)
+            .map_err(|e| anyhow!("applying the commit: {e:?}"))?;
+        let now = self.members();
+        let added = adds
+            .into_iter()
+            .map(|(identity, key, bytes)| {
+                now.iter()
+                    .find(|m| m.identity.as_bytes() == identity && m.signature_key == key)
+                    .cloned()
+                    .map(|m| (m, bytes))
+                    .context("an added member is not in the tree")
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Verified {
+            sender,
+            removed,
+            added,
+        })
+    }
 }
 
 /// The key package reference a welcome names its new member by.
@@ -661,73 +787,95 @@ mod tests {
         );
     }
 
-    /// The leaf a new member gets: the leftmost one nobody holds.
-    fn next_leaf(taken: &[u32]) -> u32 {
-        (0..).find(|l| !taken.contains(l)).unwrap()
+    fn sorted(mut v: Vec<(u32, String)>) -> Vec<(u32, String)> {
+        v.sort();
+        v
+    }
+
+    fn view(o: &Observer) -> Vec<(u32, String)> {
+        sorted(
+            o.members()
+                .into_iter()
+                .map(|m| (m.leaf, m.identity))
+                .collect(),
+        )
     }
 
     #[test]
-    fn the_server_reads_what_a_commit_really_does() {
-        let (mut a, _) = device("ann/1", 1);
+    fn the_server_verifies_commits_and_follows_the_group() {
+        let (mut a, a_key) = device("ann/1", 1);
         let devices: Vec<Device> = (2..6).map(|i| device(&format!("d/{i}"), i).0).collect();
         a.create("g").unwrap();
-        // The server's own picture of the tree.
-        let mut leaves: Vec<(u32, String)> = vec![(0, "ann/1".into())];
+        let mut o = Observer::start(&a.group_info("g").unwrap()).unwrap();
+        assert_eq!((o.group().as_str(), o.epoch()), ("g", 0));
+        assert_eq!(o.members()[0].signature_key, ed25519_public(&a_key));
 
         let kps: Vec<Vec<u8>> = devices.iter().map(|d| d.key_package().unwrap()).collect();
         let c = a.commit("g", &kps, &[]).unwrap();
-        let info = read_commit(&c.commit, "g", 0).unwrap();
-        assert_eq!(info.sender, 0);
-        assert_eq!(info.adds, kps);
-        assert!(info.removes.is_empty());
-        assert!(read_commit(&c.commit, "g", 1).is_err());
-        assert!(read_commit(&c.commit, "h", 0).is_err());
         let mut refs = welcome_members(c.welcome.as_ref().unwrap()).unwrap();
         let mut want: Vec<_> = kps.iter().map(|k| key_package_ref(k).unwrap()).collect();
         refs.sort();
         want.sort();
         assert_eq!(refs, want);
+        let v = o.apply(&c.commit).unwrap();
         a.confirm("g").unwrap();
-        for d in &devices {
-            let taken: Vec<u32> = leaves.iter().map(|l| l.0).collect();
-            leaves.push((next_leaf(&taken), d.identity().to_string()));
-        }
-        let mut real = a.leaves("g");
-        real.sort();
-        leaves.sort();
-        assert_eq!(real, leaves);
+        assert_eq!(v.sender.identity, "ann/1");
+        assert!(v.removed.is_empty());
+        assert_eq!(v.added.iter().map(|x| x.1.clone()).collect::<Vec<_>>(), kps);
+        assert_eq!(o.epoch(), 1);
+        assert_eq!(view(&o), sorted(a.leaves("g")));
+        // The same commit again is for an epoch that is over.
+        assert!(o.apply(&c.commit).is_err());
 
-        // Take two out and put a new one in, in one commit: the new one
-        // fills the leftmost free leaf.
+        // State survives a save.
+        let mut o = Observer::load(&o.save(), "g").unwrap();
+
+        // A commit whose signature was altered is refused, and nothing moves.
         let (e, _) = device("eve/1", 9);
-        let kp = e.key_package().unwrap();
         let c = a
-            .commit(
-                "g",
-                std::slice::from_ref(&kp),
-                &["d/2".to_string(), "d/4".to_string()],
-            )
+            .commit("g", &[e.key_package().unwrap()], &["d/2".to_string()])
             .unwrap();
-        let info = read_commit(&c.commit, "g", 1).unwrap();
-        let mut removed: Vec<String> = info
-            .removes
-            .iter()
-            .map(|r| leaves.iter().find(|l| l.0 == *r).unwrap().1.clone())
-            .collect();
-        removed.sort();
-        assert_eq!(removed, ["d/2", "d/4"]);
-        assert_eq!(info.adds, [kp]);
+        // The message ends with signature (64 bytes), confirmation tag and
+        // membership tag (32 bytes each), each after a one-byte length.
+        let mut bad = c.commit.clone();
+        let n = bad.len();
+        bad[n - 66 - 10] ^= 1;
+        let err = o.apply(&bad).unwrap_err().to_string();
+        assert!(err.contains("Signature"), "{err}");
+        // A wrong confirmation tag needs the epoch secret to see: the server
+        // cannot tell (members refuse it, see `process`).
+        let mut tag = c.commit.clone();
+        tag[n - 33 - 10] ^= 1;
+        let mut probe = Observer::load(&o.save(), "g").unwrap();
+        assert!(probe.apply(&tag).is_ok(), "only members can check the tag");
+        // So is one whose content was altered under a good signature.
+        let mut bad = c.commit.clone();
+        bad[40] ^= 1;
+        assert!(o.apply(&bad).is_err());
+        assert_eq!(o.epoch(), 1);
+        assert_eq!(view(&o), sorted(a.leaves("g")));
+
+        // A commit signed by a real member but made from another state of
+        // the group (a fork with the same name and epoch) does not verify:
+        // the signature covers the group context, tree hash included.
+        let (mut fork, _) = device("ann/1", 1);
+        fork.create("g").unwrap();
+        fork.commit("g", &[], &[]).unwrap();
+        fork.confirm("g").unwrap();
+        assert_eq!(fork.epoch("g"), Some(1));
+        let f = fork.commit("g", &[], &[]).unwrap();
+        assert!(o.apply(&f.commit).is_err());
+        assert_eq!(o.epoch(), 1);
+
+        // The real commit passes: one out, one in, as the tree says.
+        let v = o.apply(&c.commit).unwrap();
         a.confirm("g").unwrap();
-        leaves.retain(|l| !info.removes.contains(&l.0));
-        let taken: Vec<u32> = leaves.iter().map(|l| l.0).collect();
-        leaves.push((next_leaf(&taken), "eve/1".into()));
-        let mut real = a.leaves("g");
-        real.sort();
-        leaves.sort();
-        assert_eq!(real, leaves);
+        assert_eq!(v.removed[0].identity, "d/2");
+        assert_eq!(v.added[0].0.identity, "eve/1");
+        assert_eq!(view(&o), sorted(a.leaves("g")));
 
         // A welcome or a key package is not a commit.
-        assert!(read_commit(c.welcome.as_ref().unwrap(), "g", 1).is_err());
-        assert!(read_commit(&e.key_package().unwrap(), "g", 1).is_err());
+        assert!(o.apply(c.welcome.as_ref().unwrap()).is_err());
+        assert!(o.apply(&e.key_package().unwrap()).is_err());
     }
 }
