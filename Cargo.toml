@@ -7,7 +7,7 @@ members = ["crates/fleetcomms-proto", "crates/fleetcomms-input", "crates/fleetco
 default-members = ["crates/fleetcomms-proto", "crates/fleetcomms-input", "crates/fleetcomms-overlay", "crates/fleetcomms-server", "crates/fleetcomms-release", "crates/fleetcomms-mls"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/jkobierczynski/fleetcomms"
