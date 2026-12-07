@@ -494,13 +494,12 @@ impl Session {
         let index = key_index(k.epoch);
         let keys = KeyProvider::with_shared_key(KeyProviderOptions::default(), k.voice.to_vec());
         keys.set_shared_key(k.voice.to_vec(), index);
-        let options = RoomOptions {
-            encryption: Some(E2eeOptions {
-                encryption_type: EncryptionType::Gcm,
-                key_provider: keys.clone(),
-            }),
-            ..Default::default()
-        };
+        // RoomOptions is non-exhaustive: start from the defaults.
+        let mut options = RoomOptions::default();
+        options.encryption = Some(E2eeOptions {
+            encryption_type: EncryptionType::Gcm,
+            key_provider: keys.clone(),
+        });
         let (room, mut events) = Room::connect(&self.url, &grant.token, options)
             .await
             .context("connecting to the voice server")?;
