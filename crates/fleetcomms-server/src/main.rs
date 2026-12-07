@@ -128,7 +128,15 @@ async fn serve(state: AppState) -> Result<()> {
         );
     }
 
-    let app = routes::router(state.clone()).layer(tower_http::trace::TraceLayer::new_for_http());
+    // Request logs name the path only: query strings carry one-time sign-in
+    // codes and OAuth state.
+    let app = routes::router(state.clone()).layer(
+        tower_http::trace::TraceLayer::new_for_http().make_span_with(
+            |req: &axum::http::Request<axum::body::Body>| {
+                tracing::debug_span!("request", method = %req.method(), path = %req.uri().path())
+            },
+        ),
+    );
     let listener = tokio::net::TcpListener::bind(&state.cfg.bind).await?;
     tracing::info!(
         guild = %state.cfg.discord.guild_id,
@@ -137,9 +145,12 @@ async fn serve(state: AppState) -> Result<()> {
         "Discord role mapping loaded"
     );
     tracing::info!(addr = %state.cfg.bind, "listening");
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown())
-        .await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown())
+    .await?;
     Ok(())
 }
 

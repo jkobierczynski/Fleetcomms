@@ -478,11 +478,11 @@ async fn history(
 ) -> ApiResult<Json<Vec<ChatMessage>>> {
     let me = caller(&s, &c).await?;
     let (room, seat) = room_and_seat(&s, &me, &id).await?;
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {MESSAGE_COLS} FROM {MESSAGE_FROM}
          WHERE m.room_id = ?1 AND m.id < ?2 AND m.at >= ?3 AND (?4 = 0 OR m.pinned = 1)
          ORDER BY m.id DESC LIMIT ?5"
-    ))
+    )))
     .bind(&room.id)
     .bind(q.before.unwrap_or(i64::MAX))
     .bind(seat.since.unwrap_or(0))

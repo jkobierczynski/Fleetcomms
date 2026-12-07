@@ -172,6 +172,15 @@ Chat and voice are end-to-end encrypted. Every chat room and every voice room ha
 
 Group state and old chat keys live next to the device key (`mls-*.state`, `mls-*.keys`), sealed with DPAPI on Windows.
 
+### Server protections
+
+- **Rate limits.** Sign-in and token refresh are limited per IP address; everything else per account, with tighter limits for chat messages and pictures. Past a limit the server answers 429 with `Retry-After`. Each account may hold 8 event sockets at once, and a socket that floods the server is closed. Tune it under `[limits]` in `fleetcomms.toml`; behind Caddy set `trust_forwarded_for = true` so limits apply to the visitor, not to Caddy.
+- **Roles stay current without the bot.** With a bot token the server asks Discord at every token refresh. Without one it keeps the Discord token from sign-in (encrypted with a key derived from the token secret) and re-checks roles every 15 minutes. Someone who left the Discord server or lost their role loses access at the next check; if Discord can't be asked for 24 hours, the session ends and they sign in again.
+- **Voice passes** allow audio only, no data messages.
+- **Logs** hold method and path, never query strings (the events socket carries its token there).
+- **Updates** are streamed to `fleetcomms.new.exe` and checked for size and hash as they arrive; nothing replaces the program until the whole file matches the signed manifest.
+- **CI** pins every GitHub Action to a commit, gives workflows read-only access (the release job alone may write), and runs `cargo audit`. Advisories that don't reach Fleetcomms are listed with reasons in `.cargo/audit.toml`.
+
 ## Develop
 
 ```sh

@@ -14,6 +14,7 @@ use fleetcomms_proto::*;
 use serde::Deserialize;
 
 pub fn router(state: AppState) -> Router {
+    let limits = axum::middleware::from_fn_with_state(state.clone(), crate::limits::limit);
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .route("/auth/discord/start", get(discord_start))
@@ -45,6 +46,7 @@ pub fn router(state: AppState) -> Router {
         .route("/livekit/webhook", post(livekit_webhook))
         .merge(crate::chat::router())
         .merge(crate::mls::router())
+        .layer(limits)
         .with_state(state)
 }
 
@@ -127,10 +129,14 @@ async fn discord_callback_inner(s: &AppState, q: CallbackQuery) -> anyhow::Resul
         anyhow::bail!("missing code")
     };
 
-    let user_token = s.discord.exchange_code(&code).await?;
+    let tokens = s.discord.exchange_code(&code).await?;
     // Taken before asking Discord, so a removal that lands after this moment wins.
     let checked_at = db::stamp();
-    let member = match s.discord.member_with_user_token(&user_token).await? {
+    let member = match s
+        .discord
+        .member_with_user_token(&tokens.access_token)
+        .await?
+    {
         Membership::Member(m) => m,
         Membership::NotMember => {
             return Ok(page(
@@ -171,6 +177,12 @@ async fn discord_callback_inner(s: &AppState, q: CallbackQuery) -> anyhow::Resul
             "Your access was removed while you were signing in. If you are back in the org's Discord server, try again.",
         ));
     };
+    // Kept (sealed) so roles can be re-checked without a bot.
+    if !s.discord.has_bot()
+        && let Err(e) = crate::recheck::save(s, &user.id, &tokens).await
+    {
+        tracing::warn!(error = %e, user = %user.id, "could not keep the Discord token");
+    }
     let login_code = db::put_login_code(&s.db, &user.id).await?;
     tracing::info!(
         user = %user.id,
@@ -310,15 +322,23 @@ async fn refresh(
         db::revoke_session(&s.db, &sid).await?;
         return Err(ApiError::Unauthorized);
     }
-    // Promotions and demotions in Discord take effect here.
-    if let Some(discord_id) = &user.discord_id
-        && s.discord.has_bot()
-    {
+    // Promotions, demotions and departures in Discord take effect here: with
+    // the bot on every refresh, else with the person's own Discord token
+    // every 15 minutes. Roles Discord could not confirm for a day end the
+    // session.
+    if let Some(discord_id) = &user.discord_id {
         let lock = s.user_lock(discord_id);
         let _held = lock.lock().await;
         let checked_at = db::stamp();
-        match s.discord.member_with_bot(discord_id).await {
-            Ok(Membership::Member(m)) => match s.discord.config().map_roles(&m.roles) {
+        let asked = if s.discord.has_bot() {
+            Some(s.discord.member_with_bot(discord_id).await.map(Some))
+        } else if crate::recheck::due(&user) {
+            Some(crate::recheck::membership(&s, &user.id).await)
+        } else {
+            None
+        };
+        match asked {
+            Some(Ok(Some(Membership::Member(m)))) => match s.discord.config().map_roles(&m.roles) {
                 Some(role) => {
                     // A demotion ends this user's other sessions and drops them from
                     // voice rooms; this session continues with the lower role.
@@ -338,13 +358,28 @@ async fn refresh(
                     return Err(ApiError::Unauthorized);
                 }
             },
-            Ok(Membership::NotMember) => {
+            Some(Ok(Some(Membership::NotMember))) => {
                 crate::bot::remove_access(&s, &user.id, "no longer in the Discord server").await?;
+                let _ = crate::recheck::forget(&s, &user.id).await;
                 return Err(ApiError::Unauthorized);
             }
-            // Discord outage: keep the session on the last known role snapshot.
-            Err(e) => {
-                tracing::warn!(error = %e, user = %user.id, "role re-check failed; using last snapshot")
+            // Nothing could be asked (no stored token), or Discord did not
+            // answer: keep the last known roles while they are fresh enough.
+            Some(Ok(None)) | Some(Err(_)) | None => {
+                if let Some(Err(e)) = &asked {
+                    tracing::warn!(error = %e, user = %user.id, "role re-check failed; using last snapshot");
+                }
+                if crate::recheck::too_old(&user) {
+                    db::revoke_session(&s.db, &sid).await?;
+                    db::audit(
+                        &s.db,
+                        &user.id,
+                        "session_ended",
+                        "roles not confirmed by Discord for a day",
+                    )
+                    .await;
+                    return Err(ApiError::Unauthorized);
+                }
             }
         }
     }
@@ -1091,7 +1126,17 @@ async fn events(
     Query(q): Query<EventsQuery>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    ws.on_upgrade(move |socket| event_stream(s, c, q.mls, socket))
+    let Some(slot) = s.socket_opened(&c.sub) else {
+        return ApiError::TooMany("too many live-update connections for this account".into())
+            .into_response();
+    };
+    // Clients only listen: small frames, nothing to buffer.
+    ws.max_message_size(4096)
+        .max_frame_size(4096)
+        .on_upgrade(move |socket| async move {
+            let _slot = slot;
+            event_stream(s, c, q.mls, socket).await
+        })
 }
 
 async fn event_stream(s: AppState, c: crate::auth::Claims, mls: bool, mut socket: WebSocket) {
@@ -1099,6 +1144,8 @@ async fn event_stream(s: AppState, c: crate::auth::Claims, mls: bool, mut socket
     use tokio::sync::broadcast::error::RecvError;
     let mut rx = s.events.subscribe();
     let _online = mls.then(|| s.mls_connected(&c.sub));
+    // Messages from the client in the current 30 s check period.
+    let mut inbound = 0u32;
     let mut check = tokio::time::interval(std::time::Duration::from_secs(30));
     loop {
         tokio::select! {
@@ -1127,9 +1174,17 @@ async fn event_stream(s: AppState, c: crate::auth::Claims, mls: bool, mut socket
             },
             msg = socket.recv() => match msg {
                 Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return,
-                Some(Ok(_)) => {}
+                Some(Ok(_)) => {
+                    // Clients send nothing but pings; a flood ends the connection.
+                    inbound += 1;
+                    if inbound > 60 {
+                        let _ = socket.send(Message::Close(None)).await;
+                        return;
+                    }
+                }
             },
             _ = check.tick() => {
+                inbound = 0;
                 // Revoked sessions and role changes end the stream.
                 if !matches!(db::active_session_role(&s.db, &c.sid).await, Ok(Some(r)) if r == c.role) {
                     let _ = socket.send(Message::Close(None)).await;

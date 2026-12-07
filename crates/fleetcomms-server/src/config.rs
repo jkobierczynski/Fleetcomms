@@ -28,6 +28,9 @@ pub struct Config {
     pub refresh_token_ttl_days: u64,
     pub discord: DiscordConfig,
     pub livekit: LiveKitConfig,
+    /// Abuse limits (`[limits]`); defaults apply when left out.
+    #[serde(default)]
+    pub limits: crate::limits::Limits,
 }
 
 #[derive(Debug, Clone, Deserialize)]

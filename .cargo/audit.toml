@@ -1,0 +1,31 @@
+# `cargo audit` (CI job "Dependency audit"). Advisories listed here were
+# checked and do not apply to how Fleetcomms uses the crate; look again when
+# the crates that pull them in are updated.
+[advisories]
+ignore = [
+    # rsa (Marvin timing attack), via jsonwebtoken: org tokens are HS256 and
+    # nothing decrypts with RSA. No fixed rsa 0.9 exists.
+    "RUSTSEC-2023-0071",
+    # crypto-bigint 0.5 timing, via p256 in openmls' HPKE backend: our MLS
+    # suite uses X25519 and Ed25519, never P-256.
+    "RUSTSEC-2026-0387",
+    # curve25519-dalek 4 AVX-512 backend bug: that backend needs a nightly
+    # compiler; release builds use stable. ed25519-dalek 2 pins dalek 4.
+    "RUSTSEC-2026-0620",
+    # libcrux-kem panics on short hybrid keys, via hpke-rs: only the X-Wing
+    # post-quantum suite uses it, and Fleetcomms' MLS suite is not that one.
+    "RUSTSEC-2026-0330",
+    "RUSTSEC-2026-0331",
+    # rustls 0.22 / rustls-webpki 0.102, via serenity's Discord gateway
+    # (serenity 0.12.5 is the newest): it only talks to Discord's servers,
+    # which use public CA certificates without name constraints or CRLs; it
+    # has no post-quantum exchange to downgrade, and TLS sessions are never
+    # Debug-printed. Drop these when serenity moves to rustls 0.23.
+    "RUSTSEC-2026-0346",
+    "RUSTSEC-2026-0349",
+    "RUSTSEC-2026-0049",
+    "RUSTSEC-2026-0098",
+    "RUSTSEC-2026-0099",
+    "RUSTSEC-2026-0104",
+    "RUSTSEC-2026-0382",
+]

@@ -116,6 +116,40 @@ pub fn check_file(m: &Manifest, bytes: &[u8]) -> Result<(), UpdateError> {
     Ok(())
 }
 
+/// Checks a download against its manifest while it streams in.
+#[derive(Default)]
+pub struct Download {
+    hash: Sha256,
+    len: u64,
+}
+
+impl Download {
+    /// Add a piece; refuses as soon as the download is longer than the
+    /// manifest says.
+    pub fn add(&mut self, m: &Manifest, piece: &[u8]) -> Result<(), UpdateError> {
+        self.len += piece.len() as u64;
+        if self.len > m.size {
+            return Err(UpdateError::WrongFile);
+        }
+        self.hash.update(piece);
+        Ok(())
+    }
+
+    /// The whole download: right length and hash.
+    pub fn finish(self, m: &Manifest) -> Result<(), UpdateError> {
+        let hex: String = self
+            .hash
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        if self.len != m.size || hex != m.sha256.to_ascii_lowercase() {
+            return Err(UpdateError::WrongFile);
+        }
+        Ok(())
+    }
+}
+
 pub fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()
