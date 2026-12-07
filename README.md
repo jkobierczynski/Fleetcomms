@@ -14,7 +14,7 @@ Then for each release: raise `version` in the top `Cargo.toml`, merge, and push 
 
 ## Run the server
 
-On a VPS with Docker and two DNS names (one for the org server, one for LiveKit):
+For a full, step-by-step install on a fresh VPS (SSH hardening, firewall, secrets, TLS, backups and updates), follow [docs/DEPLOY.md](docs/DEPLOY.md). The short version, on a VPS with Docker and two DNS names (one for the org server, one for LiveKit):
 
 1. Create a Discord application at <https://discord.com/developers/applications>:
    - OAuth2: add the redirect `https://<org server domain>/auth/discord/callback`.
