@@ -1594,3 +1594,353 @@ async fn voice_activation_rule_and_away_status() {
     let users: Vec<UserSummary> = api.json("GET", "/users", Some(admin), None).await;
     assert!(users.iter().all(|u| !u.away));
 }
+
+/// One test device: its MLS state and session.
+struct Dev {
+    mls: fleetcomms_mls::Device,
+    token: String,
+}
+
+impl Dev {
+    fn new(session: &SessionResponse, seed: u8) -> Self {
+        let identity = mls::device_identity(
+            &session.user.id,
+            session.user.key_fingerprint.as_deref().unwrap(),
+        );
+        Dev {
+            mls: fleetcomms_mls::Device::open(&identity, &[seed; 32], None).unwrap(),
+            token: session.access_token.clone(),
+        }
+    }
+
+    async fn upload(&self, api: &Api, n: usize) -> mls::KeyPackageCount {
+        let kps: Vec<String> = (0..n)
+            .map(|_| b64(&self.mls.key_package().unwrap()))
+            .collect();
+        api.json(
+            "POST",
+            "/mls/key-packages",
+            Some(&self.token),
+            Some(json!({ "key_packages": kps })),
+        )
+        .await
+    }
+
+    async fn status(&self, api: &Api, room: &str) -> Option<mls::MlsRoomState> {
+        let mut out: Vec<mls::MlsRoomState> = api
+            .json(
+                "POST",
+                "/mls/status",
+                Some(&self.token),
+                Some(json!({ "rooms": [room] })),
+            )
+            .await;
+        out.pop()
+    }
+
+    /// Commit what the server says is pending; returns the new state.
+    async fn commit_pending(&mut self, api: &Api, room: &str) -> Option<mls::MlsRoomState> {
+        let p: mls::MlsPending = api
+            .json(
+                "GET",
+                &format!("/mls/rooms/{room}/pending"),
+                Some(&self.token),
+                None,
+            )
+            .await;
+        if p.is_empty() {
+            return None;
+        }
+        let kps: Vec<Vec<u8>> = p.adds.iter().map(|a| unb64(&a.key_package)).collect();
+        let c = self.mls.commit(&p.group, &kps, &p.removes).unwrap();
+        let st: mls::MlsRoomState = api
+            .json(
+                "POST",
+                &format!("/mls/rooms/{room}/commit"),
+                Some(&self.token),
+                Some(json!({
+                    "group": p.group,
+                    "epoch": c.epoch,
+                    "commit": b64(&c.commit),
+                    "welcome": c.welcome.as_deref().map(b64),
+                    "adds": p.adds.iter().map(|a| a.key_package_id).collect::<Vec<_>>(),
+                    "removes": p.removes,
+                })),
+            )
+            .await;
+        self.mls.confirm(&p.group).unwrap();
+        Some(st)
+    }
+
+    async fn catch_up(&mut self, api: &Api, room: &str, group: &str) {
+        let since = self.mls.epoch(group).unwrap();
+        let commits: Vec<mls::MlsCommitEntry> = api
+            .json(
+                "GET",
+                &format!(
+                    "/mls/rooms/{room}/commits?group={}&since={since}",
+                    enc(group)
+                ),
+                Some(&self.token),
+                None,
+            )
+            .await;
+        for c in commits {
+            self.mls.process(group, &unb64(&c.commit)).unwrap();
+        }
+    }
+
+    async fn take_welcomes(&mut self, api: &Api) -> Vec<String> {
+        let ws: Vec<mls::MlsWelcome> = api
+            .json("GET", "/mls/welcomes", Some(&self.token), None)
+            .await;
+        let mut joined = Vec::new();
+        for w in ws {
+            let (group, epoch) = self.mls.join(&unb64(&w.welcome)).unwrap();
+            assert_eq!((group.as_str(), epoch), (w.group.as_str(), w.epoch));
+            api.call(
+                "DELETE",
+                &format!("/mls/welcomes/{}", w.id),
+                Some(&self.token),
+                None,
+            )
+            .await;
+            joined.push(group);
+        }
+        joined
+    }
+}
+
+fn unb64(s: &str) -> Vec<u8> {
+    fleetcomms_proto::unb64(s).unwrap()
+}
+
+fn enc(s: &str) -> String {
+    url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
+}
+
+#[tokio::test]
+async fn encryption_groups_follow_who_may_read() {
+    use fleetcomms_mls::Purpose;
+    let roles: Roles = Arc::new(Mutex::new(Some(vec!["1"])));
+    let api = setup(roles).await;
+    let admin = discord_login(&api, &SigningKey::from_bytes(&[9u8; 32]))
+        .await
+        .access_token;
+    let ann = invited(&api, &admin, "member", "Ann", 41).await;
+    let ben = invited(&api, &admin, "member", "Ben", 42).await;
+    let mut a = Dev::new(&ann, 41);
+    let mut b = Dev::new(&ben, 42);
+
+    // Key packages must be this device's.
+    let (status, _, _) = api
+        .call(
+            "POST",
+            "/mls/key-packages",
+            Some(&a.token),
+            Some(json!({ "key_packages": [b64(&b.mls.key_package().unwrap())] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(a.upload(&api, 3).await.available, 3);
+    assert_eq!(b.upload(&api, 3).await.available, 3);
+
+    // Ann starts the org room's group.
+    let st = a.status(&api, "org").await.unwrap();
+    assert_eq!(
+        (st.group.as_deref(), st.next_group.as_str()),
+        (None, "org#0")
+    );
+    a.mls.create("org#0").unwrap();
+    let st: mls::MlsRoomState = api
+        .json(
+            "POST",
+            "/mls/rooms/org/create",
+            Some(&a.token),
+            Some(json!({"group": "org#0"})),
+        )
+        .await;
+    assert!(st.member && st.epoch == 0);
+    // A second creation of the same generation fails.
+    let (status, _, _) = api
+        .call(
+            "POST",
+            "/mls/rooms/org/create",
+            Some(&b.token),
+            Some(json!({"group": "org#0"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // Plain text is refused once the room is encrypted.
+    let (status, _, _) = api
+        .call(
+            "POST",
+            "/chat/rooms/org/messages",
+            Some(&a.token),
+            Some(json!({"body": "hi"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Ben asks; Ann adds him; he joins from the welcome.
+    let _: mls::MlsRoomState = api
+        .json("POST", "/mls/rooms/org/request", Some(&b.token), None)
+        .await;
+    let (status, _, _) = api
+        .call("GET", "/mls/rooms/org/pending", Some(&b.token), None)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "only members commit");
+    let st = a.commit_pending(&api, "org").await.unwrap();
+    assert_eq!(st.epoch, 1);
+    assert_eq!(b.take_welcomes(&api).await, ["org#0"]);
+    assert!(b.status(&api, "org").await.unwrap().member);
+    assert!(
+        a.commit_pending(&api, "org").await.is_none(),
+        "nothing left"
+    );
+    let (epoch, key) = a.mls.key("org#0", Purpose::Chat).unwrap();
+    assert_eq!(b.mls.key("org#0", Purpose::Chat).unwrap(), (epoch, key));
+    assert_eq!(b.upload(&api, 0).await.available, 2, "one key package used");
+
+    // A sealed message goes through and comes back as sealed.
+    let sealed = mls::Sealed {
+        group: "org#0".into(),
+        epoch,
+    };
+    let body = b64(&fleetcomms_mls::seal::seal(
+        &key,
+        b"o7",
+        &mls::sealed_aad("org", &sealed, "message"),
+    ));
+    let m: ChatMessage = api
+        .json(
+            "POST",
+            "/chat/rooms/org/messages",
+            Some(&b.token),
+            Some(json!({"body": body, "sealed": sealed})),
+        )
+        .await;
+    let hist: Vec<ChatMessage> = api
+        .json("GET", "/chat/rooms/org/messages", Some(&a.token), None)
+        .await;
+    let got = hist.iter().find(|x| x.id == m.id).unwrap();
+    assert_eq!(got.sealed.as_ref(), Some(&sealed));
+    let plain = fleetcomms_mls::seal::open(
+        &key,
+        &unb64(&got.body),
+        &mls::sealed_aad("org", &sealed, "message"),
+    )
+    .unwrap();
+    assert_eq!(plain, b"o7");
+    // A key from a future epoch is refused.
+    let (status, _, _) = api
+        .call(
+            "POST",
+            "/chat/rooms/org/messages",
+            Some(&b.token),
+            Some(json!({"body": body, "sealed": {"group": "org#0", "epoch": 9}})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // A stale commit is refused.
+    let c = b.mls.commit("org#0", &[], &[]).unwrap();
+    let (status, _, _) = api
+        .call(
+            "POST",
+            "/mls/rooms/org/commit",
+            Some(&b.token),
+            Some(json!({"group": "org#0", "epoch": 0, "commit": b64(&c.commit)})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    b.mls.discard("org#0").unwrap();
+
+    // An ad-hoc chat: Ben leaves it, and the next commit takes his device out.
+    let wing: String = api
+        .json(
+            "POST",
+            "/chat/adhoc",
+            Some(&a.token),
+            Some(json!({"name": "Wing", "members": [ben.user.id]})),
+        )
+        .await;
+    let group = mls::group_name(&wing, 0);
+    a.mls.create(&group).unwrap();
+    let _: mls::MlsRoomState = api
+        .json(
+            "POST",
+            &format!("/mls/rooms/{wing}/create"),
+            Some(&a.token),
+            Some(json!({"group": group})),
+        )
+        .await;
+    let _: mls::MlsRoomState = api
+        .json(
+            "POST",
+            &format!("/mls/rooms/{wing}/request"),
+            Some(&b.token),
+            None,
+        )
+        .await;
+    a.commit_pending(&api, &wing).await.unwrap();
+    assert_eq!(b.take_welcomes(&api).await, std::slice::from_ref(&group));
+    let (status, _, _) = api
+        .call(
+            "POST",
+            &format!("/chat/rooms/{wing}/members"),
+            Some(&a.token),
+            Some(json!({"user_id": ben.user.id, "on": false})),
+        )
+        .await;
+    assert!(status.is_success());
+    assert!(
+        b.status(&api, &wing).await.is_none(),
+        "not his room any more"
+    );
+    let p: mls::MlsPending = api
+        .json(
+            "GET",
+            &format!("/mls/rooms/{wing}/pending"),
+            Some(&a.token),
+            None,
+        )
+        .await;
+    let b_identity = b.mls.identity().to_string();
+    assert_eq!(p.removes, [b_identity]);
+    a.commit_pending(&api, &wing).await.unwrap();
+    let (status, _, _) = api
+        .call(
+            "GET",
+            &format!("/mls/rooms/{wing}/commits?group={}&since=1", enc(&group)),
+            Some(&b.token),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Ben loses his org state; with nobody else connected he starts a new
+    // generation, and Ann then has to ask to be added to it.
+    b.catch_up(&api, "org", "org#0").await;
+    b.mls.forget("org#0").unwrap();
+    let st = b.status(&api, "org").await.unwrap();
+    assert!(st.member && st.may_reset, "nobody is connected in a test");
+    assert_eq!(st.next_group, "org#1");
+    b.mls.create("org#1").unwrap();
+    let _: mls::MlsRoomState = api
+        .json(
+            "POST",
+            "/mls/rooms/org/create",
+            Some(&b.token),
+            Some(json!({"group": "org#1"})),
+        )
+        .await;
+    let st = a.status(&api, "org").await.unwrap();
+    assert_eq!((st.group.as_deref(), st.member), (Some("org#1"), false));
+    // Old sealed messages keep their group name, so Ann can still open them.
+    let hist: Vec<ChatMessage> = api
+        .json("GET", "/chat/rooms/org/messages", Some(&a.token), None)
+        .await;
+    assert!(hist.iter().any(|x| x.sealed.as_ref() == Some(&sealed)));
+}

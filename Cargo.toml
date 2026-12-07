@@ -1,10 +1,10 @@
 [workspace]
 resolver = "3"
-members = ["crates/fleetcomms-proto", "crates/fleetcomms-input", "crates/fleetcomms-overlay", "crates/fleetcomms-server", "crates/fleetcomms-client", "crates/fleetcomms-release"]
+members = ["crates/fleetcomms-proto", "crates/fleetcomms-input", "crates/fleetcomms-overlay", "crates/fleetcomms-server", "crates/fleetcomms-client", "crates/fleetcomms-release", "crates/fleetcomms-mls"]
 # The client links libwebrtc, which on Linux needs clang 21+. Plain `cargo build`
 # and `cargo test` cover the server; build the client with `-p fleetcomms-client`
 # (CI builds it on Windows, its target platform).
-default-members = ["crates/fleetcomms-proto", "crates/fleetcomms-input", "crates/fleetcomms-overlay", "crates/fleetcomms-server", "crates/fleetcomms-release"]
+default-members = ["crates/fleetcomms-proto", "crates/fleetcomms-input", "crates/fleetcomms-overlay", "crates/fleetcomms-server", "crates/fleetcomms-release", "crates/fleetcomms-mls"]
 
 [workspace.package]
 version = "0.1.0"
@@ -16,6 +16,7 @@ repository = "https://github.com/jkobierczynski/fleetcomms"
 fleetcomms-proto = { path = "crates/fleetcomms-proto" }
 fleetcomms-input = { path = "crates/fleetcomms-input" }
 fleetcomms-overlay = { path = "crates/fleetcomms-overlay" }
+fleetcomms-mls = { path = "crates/fleetcomms-mls" }
 anyhow = "1"
 base64 = "0.22"
 clap = { version = "4", features = ["derive", "env"] }

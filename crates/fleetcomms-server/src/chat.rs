@@ -11,8 +11,9 @@
 //! messages or just its pictures. Pictures live in the database next to
 //! their message and go with it.
 //!
-//! Messages and pictures are stored unencrypted for now. End-to-end
-//! encryption with MLS groups is build step 7.
+//! Once a room has an MLS group (see `crate::mls`), messages, captions and
+//! pictures arrive sealed with the group's key and are stored as they came;
+//! the server cannot read them, and takes nothing unsealed in that room.
 
 use crate::auth::AuthUser;
 use crate::db::{self, Db, now};
@@ -410,12 +411,52 @@ fn row_to_message(r: &sqlx::sqlite::SqliteRow) -> Result<ChatMessage> {
                 })
             })
             .transpose()?,
+        sealed: r
+            .try_get::<Option<String>, _>("mls_group")?
+            .map(|group| -> Result<fleetcomms_proto::mls::Sealed> {
+                Ok(fleetcomms_proto::mls::Sealed {
+                    group,
+                    epoch: r.try_get::<i64, _>("mls_epoch")? as u64,
+                })
+            })
+            .transpose()?,
     })
+}
+
+/// A room with an encryption group takes only messages sealed with its
+/// current group (at an epoch it has reached); a room without one takes
+/// only plain text.
+async fn check_sealed(
+    s: &AppState,
+    room: &str,
+    sealed: Option<&fleetcomms_proto::mls::Sealed>,
+) -> ApiResult<()> {
+    match (crate::mls::group_of(&s.db, room).await?, sealed) {
+        (None, None) => Ok(()),
+        (Some(_), None) => Err(ApiError::BadRequest(
+            "this chat is end-to-end encrypted: update Fleetcomms".into(),
+        )),
+        (None, Some(_)) => Err(ApiError::Conflict(
+            "this chat has no encryption group yet".into(),
+        )),
+        (Some(g), Some(x)) if x.group == g.group_id && x.epoch <= g.epoch => Ok(()),
+        (Some(_), Some(_)) => Err(ApiError::Conflict(
+            "the chat's key changed: sync and try again".into(),
+        )),
+    }
+}
+
+/// A sealed body or caption: base64 of at most [`MAX_SEALED_MESSAGE`].
+fn check_sealed_text(what: &str, body: &str) -> ApiResult<()> {
+    if body.len() > MAX_SEALED_MESSAGE || unb64(body).is_err() {
+        return Err(ApiError::BadRequest(format!("{what} is not a sealed text")));
+    }
+    Ok(())
 }
 
 /// Columns for `row_to_message`, with `FROM MESSAGE_FROM`.
 const MESSAGE_COLS: &str = "m.id, m.room_id, m.author_id, u.display_name AS author_name, m.body, \
-     m.at, m.pinned, p.mime AS pmime, length(p.bytes) AS psize";
+     m.at, m.pinned, p.mime AS pmime, length(p.bytes) AS psize, m.mls_group, m.mls_epoch";
 const MESSAGE_FROM: &str = "chat_messages m JOIN users u ON u.id = m.author_id \
      LEFT JOIN chat_pictures p ON p.message_id = m.id";
 
@@ -521,19 +562,28 @@ async fn post_message(
     let me = caller(&s, &c).await?;
     let (room, seat) = room_and_seat(&s, &me, &id).await?;
     let t = check_post(&s, &room, &seat, &me).await?;
-    let body = req.body.trim();
-    if body.is_empty() || body.chars().count() > MAX_CHAT_MESSAGE {
+    check_sealed(&s, &room.id, req.sealed.as_ref()).await?;
+    let body = if req.sealed.is_some() {
+        check_sealed_text("the message", &req.body)?;
+        req.body.as_str()
+    } else {
+        req.body.trim()
+    };
+    if body.is_empty() || (req.sealed.is_none() && body.chars().count() > MAX_CHAT_MESSAGE) {
         return Err(ApiError::BadRequest(format!(
             "a message is 1 to {MAX_CHAT_MESSAGE} characters"
         )));
     }
     let msg_id: i64 = sqlx::query(
-        "INSERT INTO chat_messages (room_id, author_id, body, at) VALUES (?, ?, ?, ?) RETURNING id",
+        "INSERT INTO chat_messages (room_id, author_id, body, at, mls_group, mls_epoch)
+         VALUES (?, ?, ?, ?, ?, ?) RETURNING id",
     )
     .bind(&room.id)
     .bind(&me.id)
     .bind(body)
     .bind(t)
+    .bind(req.sealed.as_ref().map(|x| x.group.clone()))
+    .bind(req.sealed.as_ref().map(|x| x.epoch as i64))
     .fetch_one(&s.db)
     .await
     .map_err(anyhow::Error::from)?
@@ -547,6 +597,7 @@ async fn post_message(
         at: t,
         pinned: false,
         picture: None,
+        sealed: req.sealed,
     };
     s.send(
         Audience::Room(room.id.clone()),
@@ -561,6 +612,11 @@ async fn post_message(
 struct PictureQuery {
     #[serde(default)]
     caption: String,
+    /// Sealed pictures: the key (`group`, `epoch`) and the picture's type,
+    /// which the server cannot see in the sealed bytes.
+    group: Option<String>,
+    epoch: Option<u64>,
+    mime: Option<String>,
 }
 
 /// `POST /chat/rooms/{id}/pictures?caption=...` with the picture as the body.
@@ -579,7 +635,19 @@ async fn post_picture(
             "only the chat's admins post pictures here".into(),
         ));
     }
-    let limit = room.max_picture_kb.clamp(1, MAX_PICTURE_KB) as usize * 1024;
+    let sealed = match (q.group, q.epoch) {
+        (Some(group), Some(epoch)) => Some(fleetcomms_proto::mls::Sealed { group, epoch }),
+        (None, None) => None,
+        _ => {
+            return Err(ApiError::BadRequest(
+                "a sealed picture names group and epoch".into(),
+            ));
+        }
+    };
+    check_sealed(&s, &room.id, sealed.as_ref()).await?;
+    // Sealing adds a nonce and a tag.
+    let overhead = if sealed.is_some() { 28 } else { 0 };
+    let limit = room.max_picture_kb.clamp(1, MAX_PICTURE_KB) as usize * 1024 + overhead;
     if body.is_empty() {
         return Err(ApiError::BadRequest("the picture is empty".into()));
     }
@@ -590,25 +658,40 @@ async fn post_picture(
             room.max_picture_kb
         )));
     }
-    let Some(mime) = sniff_picture(&body) else {
+    let mime = match (&sealed, q.mime.as_deref()) {
+        (Some(_), Some(m)) => PICTURE_TYPES.iter().copied().find(|t| *t == m),
+        (Some(_), None) => None,
+        (None, _) => sniff_picture(&body),
+    };
+    let Some(mime) = mime else {
         return Err(ApiError::BadRequest(
             "only PNG, JPEG, GIF and WebP pictures".into(),
         ));
     };
-    let caption = q.caption.trim();
-    if caption.chars().count() > MAX_CHAT_MESSAGE {
+    let caption = if sealed.is_some() {
+        if !q.caption.is_empty() {
+            check_sealed_text("the caption", &q.caption)?;
+        }
+        q.caption.as_str()
+    } else {
+        q.caption.trim()
+    };
+    if sealed.is_none() && caption.chars().count() > MAX_CHAT_MESSAGE {
         return Err(ApiError::BadRequest(format!(
             "a caption is at most {MAX_CHAT_MESSAGE} characters"
         )));
     }
     let mut tx = s.db.begin().await.map_err(anyhow::Error::from)?;
     let msg_id: i64 = sqlx::query(
-        "INSERT INTO chat_messages (room_id, author_id, body, at) VALUES (?, ?, ?, ?) RETURNING id",
+        "INSERT INTO chat_messages (room_id, author_id, body, at, mls_group, mls_epoch)
+         VALUES (?, ?, ?, ?, ?, ?) RETURNING id",
     )
     .bind(&room.id)
     .bind(&me.id)
     .bind(caption)
     .bind(t)
+    .bind(sealed.as_ref().map(|x| x.group.clone()))
+    .bind(sealed.as_ref().map(|x| x.epoch as i64))
     .fetch_one(&mut *tx)
     .await
     .map_err(anyhow::Error::from)?
@@ -633,6 +716,7 @@ async fn post_picture(
             mime: mime.into(),
             bytes: body.len() as u32,
         }),
+        sealed,
     };
     s.send(
         Audience::Room(room.id.clone()),
@@ -652,7 +736,7 @@ async fn get_picture(
 ) -> ApiResult<axum::response::Response> {
     let me = caller(&s, &c).await?;
     let row = sqlx::query(
-        "SELECT m.room_id, m.at, p.mime, p.bytes FROM chat_pictures p
+        "SELECT m.room_id, m.at, m.mls_group, p.mime, p.bytes FROM chat_pictures p
          JOIN chat_messages m ON m.id = p.message_id WHERE p.message_id = ?",
     )
     .bind(id)
@@ -666,7 +750,11 @@ async fn get_picture(
     if seat.since.is_some_and(|since| at < since) {
         return Err(ApiError::NotFound("no such picture".into()));
     }
-    let mime: String = row.get("mime");
+    // A sealed picture is opaque bytes until the client opens it.
+    let mime: String = match row.get::<Option<String>, _>("mls_group") {
+        Some(_) => "application/octet-stream".into(),
+        None => row.get("mime"),
+    };
     let bytes: Vec<u8> = row.get("bytes");
     Ok((
         [

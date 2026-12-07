@@ -44,6 +44,7 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/audit", get(audit_log))
         .route("/livekit/webhook", post(livekit_webhook))
         .merge(crate::chat::router())
+        .merge(crate::mls::router())
         .with_state(state)
 }
 
@@ -1077,18 +1078,27 @@ async fn enforce_in_room(
 
 /// `GET /events`: a WebSocket that pushes [`ServerEvent`]s as JSON text frames.
 /// Closes when the session ends.
+#[derive(Deserialize)]
+struct EventsQuery {
+    /// The client runs end-to-end encryption: count it as online for its groups.
+    #[serde(default)]
+    mls: bool,
+}
+
 async fn events(
     State(s): State<AppState>,
     AuthUser(c): AuthUser,
+    Query(q): Query<EventsQuery>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    ws.on_upgrade(move |socket| event_stream(s, c, socket))
+    ws.on_upgrade(move |socket| event_stream(s, c, q.mls, socket))
 }
 
-async fn event_stream(s: AppState, c: crate::auth::Claims, mut socket: WebSocket) {
+async fn event_stream(s: AppState, c: crate::auth::Claims, mls: bool, mut socket: WebSocket) {
     use axum::extract::ws::Message;
     use tokio::sync::broadcast::error::RecvError;
     let mut rx = s.events.subscribe();
+    let _online = mls.then(|| s.mls_connected(&c.sub));
     let mut check = tokio::time::interval(std::time::Duration::from_secs(30));
     loop {
         tokio::select! {
@@ -1098,6 +1108,7 @@ async fn event_stream(s: AppState, c: crate::auth::Claims, mut socket: WebSocket
                         Audience::All => true,
                         Audience::User(u) => *u == c.sub,
                         Audience::Room(room) => crate::chat::can_read(&s.db, &c.sub, room).await,
+                        Audience::Users(users) => mls && users.contains(&c.sub),
                     };
                     if !for_me {
                         continue;
